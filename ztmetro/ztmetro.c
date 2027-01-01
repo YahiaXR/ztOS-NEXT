@@ -311,7 +311,7 @@ static float g_tile_out_ms = 180.0f;
  * whole launch ~1.4x: the gap 110 -> 170, the app's swing 350 -> 520; `tilems gap N`, `tilems app N` */
 static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define TURN_GAP_MS	((uint32_t)g_turn_gap_ms)	/* black between Start leaving and an app arriving */
-#define BACK_GAP_MS	TURN_GAP_MS	/* black between an app leaving and Start returning: the launch's gap (was 150) */
+#define BACK_GAP_MS	0u		/* minimal black beat between an app leaving and Start returning (was TURN_GAP_MS = 170) */
 #define APP_IN_MS	((uint32_t)g_app_in_ms)	/* an app swinging in from behind */
 #define APP_OUT_MS	250	/* and out, backward: away from the viewer */
 /* Windows Phone 8.1 HOME_EXIT choreography (Lumia 820 60 fps RNSggiWpmxM +
@@ -14641,6 +14641,37 @@ static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 			/* the launch's schedule without the tapped tile's own slot at its
 			 * end: coming back, that tile is one of the others */
 			server->return_ms = server->out_ms - TILE_TAPPED_WAIT_MS - TILE_TAPPED_LIFE_MS;
+			/* Minimize pure black screen on BACK_CLOSE by starting the clock
+			 * slightly early to consume the first visible tile's dead delay
+			 * (and edge-on fade sliver) while the outgoing app finishes exiting. */
+			if (delay >= APP_OUT_MS && server->n_tiles > 0) {
+				float min_start = 1e9f;
+				float pitch = 2.0f * (float)server->width / (float)(server->units > 0 ? server->units : 6);
+				double visible = (double)area_h(server);
+				for (int i = 0; i < server->n_tiles; i++) {
+					struct tile *t = &server->tiles[i];
+					bool vis = start_land(server) ?
+						(t->x + land_start_x(server) - server->scroll + t->w > 0 &&
+						 t->x + land_start_x(server) - server->scroll < view_w(server)) :
+						(t->y + t->h > server->scroll && t->y < server->scroll + visible);
+					if (!vis) continue;
+					float cx = start_land(server) ?
+						(float)((t->x + land_start_x(server) - server->scroll + t->w / 2) / (double)view_w(server)) :
+						(float)((t->x + t->w / 2) / (double)server->width);
+					float left = (0.75f - cx) / 0.5f;
+					left = left < 0.0f ? 0.0f : left > 1.0f ? 1.0f : left;
+					float rows_up = ((float)server->turn_bottom - (float)(t->y + t->h)) / pitch;
+					float st = TILE_ROW_MS * rows_up + TILE_LEFT_MS * left;
+					if (t->size == TILE_SMALL) st -= TILE_SMALL_EARLY_MS;
+					if (st < 0.0f) st = 0.0f;
+					if (st < min_start) min_start = st;
+				}
+				if (min_start < 1e8f) {
+					float lead = min_start + 14.0f;
+					if (lead > 100.0f) lead = 100.0f;
+					delay = delay > (uint32_t)lead ? delay - (uint32_t)lead : 0u;
+				}
+			}
 		}
 	}
 	animate(server, &server->start_t, away ? 1.0f : 0.0f,
