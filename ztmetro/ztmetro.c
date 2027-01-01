@@ -312,15 +312,16 @@ static float g_tile_out_ms = 180.0f;
 static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define TURN_GAP_MS	((uint32_t)g_turn_gap_ms)	/* black between Start leaving and an app arriving */
 #define BACK_GAP_MS	0u		/* minimal black beat between an app leaving and Start returning (was TURN_GAP_MS = 170) */
+#define BACK_OVERLAP_MS	40u		/* start incoming tiles during last ~20% of outgoing tilt (no black gap) */
 #define APP_IN_MS	((uint32_t)g_app_in_ms)	/* an app swinging in from behind */
 #define APP_OUT_MS	250	/* and out, backward: away from the viewer */
 /* Lumia 820-paced BACK_CLOSE (keeps origin/main left-edge +80° outgoing app
  * & left-edge returning Start tiles with no All Apps sweep; tightened and
  * smoothed against scripts/anim/lumia-fit.json & ret_zoom.png): */
-#define BACK_OUT_MS		210u	/* crisp outgoing app exit (solid until p=0.88) */
-#define BACK_TILE_LIFE_MS	186.0f	/* exact Lumia 820 per-tile life (lumia-fit.json) */
-#define BACK_TILE_ROW_MS	30.0f	/* tightened for tall 3-col displays (matches WP81_TILE_ROW_MS) */
-#define BACK_TILE_LEFT_MS	48.0f	/* full-width [0..1] column wave (Lumia 820: 51 ms) */
+#define BACK_OUT_MS		195u	/* crisp outgoing app exit (immediate onset, solid until p=0.80) */
+#define BACK_TILE_LIFE_MS	165.0f	/* snappy Lumia-paced per-tile settle without long crawl tail */
+#define BACK_TILE_ROW_MS	28.0f	/* tightened for tall 3-col displays */
+#define BACK_TILE_LEFT_MS	44.0f	/* full-width [0..1] column wave */
 #define BACK_TILE_SMALL_EARLY_MS 33.0f	/* exact Lumia 820 small-tile lead */
 #define BACK_TILE_JIT_START_MS	4.0f	/* subtle organic per-tile timing variation */
 #define BACK_TILE_JIT_SPEED	0.04f
@@ -624,6 +625,7 @@ struct zt_anim {
 	bool quart_out;			/* WP 8.1 volume expand/collapse: 1 - (1 - t)^4 */
 	bool wp_open_spring;		/* WP 8.1 volume initial open: fast drop + ~8% settle bounce */
 	bool wp_exit_in;		/* WP 8.1 exit: cubic-bezier(0.42, 0.0, 1.0, 1.0) */
+	bool back_exit_in;		/* BACK_CLOSE exit: cubic-bezier(0.22, 0.12, 0.88, 1.0) — no dead start */
 	bool wp_sweep_out;		/* WP 8.1 All Apps sweep: cubic-bezier(0.20, 0.20, 0.35, 1.0) */
 	bool queued;			/* set off after another on the same value: starts from where that left it */
 };
@@ -2411,6 +2413,17 @@ static void animate_wp_exit(struct zt_server *server, float *value, float to, ui
 	}
 }
 
+static void animate_back_exit(struct zt_server *server, float *value, float to, uint32_t duration,
+		uint32_t delay) {
+	animate(server, value, to, duration, delay, false);
+	for (int i = 0; i < MAX_ANIMS; i++) {
+		struct zt_anim *a = &server->anims[i];
+		if (a->active && a->value == value && a->to == to) {
+			a->back_exit_in = true;
+		}
+	}
+}
+
 static void animate_wp_sweep(struct zt_server *server, float *value, float to, uint32_t duration,
 		uint32_t delay) {
 	animate(server, value, to, duration, delay, false);
@@ -2558,6 +2571,10 @@ static bool anims_step(struct zt_server *server, uint32_t now) {
 			if (a->wp_exit_in) {
 				/* Smooth WP 8.1 accelerating exit (t^2 feel, no dead pause + snap) */
 				e = cubic_bezier(0.42f, 0.0f, 1.0f, 1.0f, t);
+			}
+			if (a->back_exit_in) {
+				/* Immediate onset BACK_CLOSE exit: moves ~5 deg on frame 1 at 60 Hz */
+				e = cubic_bezier(0.22f, 0.12f, 0.88f, 1.0f, t);
 			}
 			if (a->wp_sweep_out) {
 				/* WP 8.1 All Apps 90°->0° sweep matched to Lumia 820 ret_zoom + v1047_e2:
@@ -14742,12 +14759,13 @@ static bool waydroid_rewaking;	/* waiting for the app in front to come back (way
 
 /* Publish policy before spawning: delayed children must apply the latest focus,
  * rather than replay an old thaw after Home or screen-off has frozen Android. */
-static void waydroid_power_request(const char *state) {
+static bool waydroid_power_request(const char *state) {
 	static char last[16];
-	if (!strcmp(state, "active") && strcmp(last, "active")) waydroid_woke_ms = now_ms() | 1;
+	bool changed = strcmp(last, state) != 0;
+	if (!strcmp(state, "active") && changed) waydroid_woke_ms = now_ms() | 1;
 	snprintf(last, sizeof(last), "%s", state);
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
-	if (!runtime) return;
+	if (!runtime) return changed;
 	char path[512], temporary[520];
 	snprintf(path, sizeof(path), "%s/ztos-waydroid-power-state", runtime);
 	snprintf(temporary, sizeof(temporary), "%s.new", path);
@@ -14757,6 +14775,17 @@ static void waydroid_power_request(const char *state) {
 		fclose(out);
 		if (rename(temporary, path) != 0) unlink(temporary);
 	}
+	return changed;
+}
+
+static void waydroid_power_sync(void) {
+	/* Skip vfork()+execlp() when the helper is absent (avoids stalling the
+	 * compositor thread on systems without Waydroid power management). */
+	if (access("/usr/local/bin/ztos-waydroid-power", X_OK) != 0 &&
+			access("/usr/bin/ztos-waydroid-power", X_OK) != 0) {
+		return;
+	}
+	run_detached("ztos-waydroid-power", "sync", NULL, NULL);
 }
 
 static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel) {
@@ -14812,12 +14841,12 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 		/* in front only where it is seen: not under the lock screen or with
 		 * the screen off (screen_set and unlocking wake Android then) */
 		waydroid_power_request(!server->screen_on ? "screen-off" : server->locked ? "idle" : "active");
-		run_detached("ztos-waydroid-power", "sync", NULL, NULL);
+		waydroid_power_sync();
 		if (runtime_app_id[8] == '.')
 			waydroid_visible(runtime_app_id);
 	} else {
-		waydroid_power_request(demoloop ? "active" : "idle");
-		run_detached("ztos-waydroid-power", "sync", NULL, NULL);
+		if (waydroid_power_request(demoloop ? "active" : "idle"))
+			waydroid_power_sync();
 	}
 	server->pending_command[0] = 0;
 	server->pending_pid = 0;
@@ -14957,18 +14986,20 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 					(do_sweep ? WP81_APPLIST_OVERLAP_MS : 0u) + (uint32_t)server->return_ms);
 			} else {
 				/* EXIT_BACK: origin/main left-edge geometry (+80 deg) with crisp
-				 * Lumia 820 pacing (BACK_OUT_MS, solid until p=0.88 via exit_prog)
-				 * and smooth ease-in cubic-bezier(0.42, 0, 1, 1) on every 60 fps frame. */
+				 * Lumia 820 pacing (BACK_OUT_MS, immediate onset via back_exit_in,
+				 * solid until p=0.80, overlapped Start return with zero black gap). */
 				server->exit_mode = EXIT_NONE;
 				server->exit_applist_on = false;
 				server->exit_applist_t = 0.0f;
 				server->exit_applist_alpha = 0.0f;
-				animate_wp_exit(server, &server->app_angle, TURN_IN_DEG, BACK_OUT_MS, 0);
+				animate_back_exit(server, &server->app_angle, TURN_IN_DEG, BACK_OUT_MS, 0);
 				animate(server, &server->exit_prog, 1.0f, BACK_OUT_MS, 0, true);
 				animate_rev(server, &server->app_alpha, 0.0f, BACK_OUT_MS, 0);
-				start_turn(server, false, BACK_OUT_MS + BACK_GAP_MS);
+				uint32_t start_delay = BACK_OUT_MS > BACK_OVERLAP_MS ?
+					BACK_OUT_MS - BACK_OVERLAP_MS : 0u;
+				start_turn(server, false, start_delay + BACK_GAP_MS);
 				home_flip_arm(server, previous,
-					BACK_OUT_MS + BACK_GAP_MS + (uint32_t)server->return_ms);
+					start_delay + BACK_GAP_MS + (uint32_t)server->return_ms);
 			}
 		} else {
 			/* it closed with no retained frame: standard ztOS black gap, then Start */
@@ -18132,7 +18163,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 			if (server->exit_snap_ok && server->exit_snap_tex) {
 				/* Reuse clean 0-deg snapshot captured on exit frame 0 (no double-tilt) */
 				server->exit_snap_active = true;
-			} else if (server->output && server->output->last_submitted &&
+			} else if (!server->plane_shown && server->output && server->output->last_submitted &&
 					fabsf(server->app_angle) < 1.0f) {
 				server->exit_snap_pending = true;
 				server->exit_snap_active = true;
@@ -18153,7 +18184,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 		 * chooser goes back to the app that asked. Retain the last committed
 		 * frame from last_submitted so BACK_CLOSE swings out with zero black flash. */
 		struct zt_toplevel *asker = toplevel->asker && toplevel->asker->mapped ? toplevel->asker : NULL;
-		if (!asker && server->output && server->output->last_submitted &&
+		if (!asker && !server->plane_shown && server->output && server->output->last_submitted &&
 				!server->locked && !retro_on(server) && !desk_on(server) &&
 				server->switch_t <= 0.001f && !start_land(server)) {
 			server->exit_pending_mode = EXIT_BACK;
@@ -18263,7 +18294,7 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 			if (server->exit_snap_ok && server->exit_snap_tex) {
 				/* Reuse clean 0-deg snapshot captured on exit frame 0 (no double-tilt) */
 				server->exit_snap_active = true;
-			} else if (server->output && server->output->last_submitted &&
+			} else if (!server->plane_shown && server->output && server->output->last_submitted &&
 					fabsf(server->app_angle) < 1.0f) {
 				server->exit_snap_pending = true;
 				server->exit_snap_active = true;
@@ -27817,7 +27848,7 @@ static float turn_place(struct zt_server *server, float m[16], float x, float y,
 	} else if (server->start_back) {
 		/* origin/main left-edge hinge return, smoothed with a monotonic
 		 * Lumia 820-matched exponential settle (no kink, no end crawl,
-		 * smooth fade-in and subtle 3D cosine shading). */
+		 * crisp fade-in and subtle 3D cosine shading). */
 		if (turn >= 0.999f) {
 			mat_identity(m);
 			return 0.0f;
@@ -27826,13 +27857,13 @@ static float turn_place(struct zt_server *server, float m[16], float x, float y,
 		u = u < 0.0f ? 0.0f : u > 1.0f ? 1.0f : u;
 		float right = (x + span / 2) / (float)view_w(server);
 		right = right < 0.0f ? 0.0f : right > 1.0f ? 1.0f : right;
-		float e = expf(-2.65f * u) * (1.0f - u * u);
+		float e = expf(-3.15f * u) * (1.0f - u * u);
 		float tail = u >= 1.0f ? 0.0f : powf(1.0f - u, 0.35f);
 		angle = -(float)TURN_OUT_DEG * e;
 		z = TILE_OUT_DEPTH * server->eye * e;
-		dx = -(TILE_OUT_SWEEP_L + (TILE_OUT_SWEEP_R - TILE_OUT_SWEEP_L) * right) *
+		dx = -0.5f * (TILE_OUT_SWEEP_L + (TILE_OUT_SWEEP_R - TILE_OUT_SWEEP_L) * right) *
 			(float)view_w(server) * e * tail;
-		float fade_in = u <= 0.0f ? 0.0f : u < 0.08f ? smooth01(u / 0.08f) : 1.0f;
+		float fade_in = u <= 0.0f ? 0.0f : u < 0.04f ? smooth01(u / 0.04f) : 1.0f;
 		shade = (0.74f + 0.26f * cosf(angle * (float)M_PI / 180.0f)) * fade_in;
 	} else {
 		/* gathering speed all the way: nothing for a moment, then gone */
@@ -31134,20 +31165,31 @@ static void render_frame(struct zt_server *server) {
 		}
 	}
 	if (server->exit_snap_pending && server->output->last_submitted) {
-		GLuint prev = fbo != panel_fbo ? fbo :
-			wlr_gles2_renderer_get_buffer_fbo(server->renderer, server->output->last_submitted);
-		if (prev) {
-			glBindFramebuffer(GL_FRAMEBUFFER, prev);
-			server->exit_snap_ok = copy_fb_to_tex(&server->exit_snap_tex,
-				&server->exit_snap_w, &server->exit_snap_h,
-				&server->exit_snap_failed, OUT_W(output), OUT_H(output));
-			glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		if (server->plane_shown) {
+			/* Primary last_submitted does not contain hardware overlay plane pixels.
+			 * Wait one frame while leaving->mapped renders via GPU into fbo; if the
+			 * surface already unmapped, clear pending instead of caching a black frame. */
+			if (!server->leaving || !server->leaving->mapped) {
+				server->exit_snap_pending = false;
+				server->exit_snap_ok = false;
+				server->exit_snap_active = false;
+			}
 		} else {
-			server->exit_snap_ok = false;
-		}
-		server->exit_snap_pending = false;
-		if (!server->exit_snap_ok) {
-			server->exit_snap_active = false;
+			GLuint prev = fbo != panel_fbo ? fbo :
+				wlr_gles2_renderer_get_buffer_fbo(server->renderer, server->output->last_submitted);
+			if (prev) {
+				glBindFramebuffer(GL_FRAMEBUFFER, prev);
+				server->exit_snap_ok = copy_fb_to_tex(&server->exit_snap_tex,
+					&server->exit_snap_w, &server->exit_snap_h,
+					&server->exit_snap_failed, OUT_W(output), OUT_H(output));
+				glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+			} else {
+				server->exit_snap_ok = false;
+			}
+			server->exit_snap_pending = false;
+			if (!server->exit_snap_ok) {
+				server->exit_snap_active = false;
+			}
 		}
 	}
 	server->rot_snap_early = false;
@@ -31221,9 +31263,11 @@ static void render_frame(struct zt_server *server) {
 		 server->exit_prog > 0.0f);
 	if (exit_solid_out) {
 		float p = server->exit_prog;
-		/* Keep outgoing app 100% solid bright until edge-on (matches Lumia 820,
-		 * v1046_out1 & v1047_out2; eliminates muddy grey dim tail on both exits). */
-		exit_out_alpha = p < 0.88f ? 1.0f : p >= 1.0f ? 0.0f : 1.0f - (p - 0.88f) / 0.12f;
+		/* Keep outgoing app solid bright until edge-on; fade slightly earlier on
+		 * BACK_CLOSE (p=0.80) so it melts smoothly into overlapping Start tiles. */
+		float fade_start = server->exit_mode == EXIT_HOME ? 0.88f : 0.80f;
+		exit_out_alpha = p < fade_start ? 1.0f : p >= 1.0f ? 0.0f :
+			1.0f - (p - fade_start) / (1.0f - fade_start);
 	}
 	/* (the app's area in the view: drawn with view_begin) */
 	struct app_draw draw = { .server = server, .x = area_x(server), .y = area_y(server) - server->app_lift, .scale = 1.0f,
