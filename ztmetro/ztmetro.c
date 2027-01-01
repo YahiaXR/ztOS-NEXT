@@ -315,33 +315,33 @@ static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define APP_IN_MS	((uint32_t)g_app_in_ms)	/* an app swinging in from behind */
 #define APP_OUT_MS	250	/* and out, backward: away from the viewer */
 /* 1:1 Windows Phone 8.1 app closing choreography (emulator + Lumia 1080p):
- *  - EXIT_BACK: outgoing rotates +78° (right edge recedes -Z) around (0.0, 0.5)
- *    in 200 ms, 60 ms dark gap, NO All Apps sweep, Start tiles swing in from
- *    +Z (-72° -> 0°).
- *  - EXIT_HOME: outgoing rotates -72° (right edge swings +Z, left recedes -Z,
- *    tx -6% W) in 200 ms, 60 ms dark gap, All Apps column sweeps left->right
- *    (210 ms, in front of tiles), Start tiles start +67 ms into sweep and
- *    swing in from -Z (+72° -> 0°, z -4% eye).
- *  - Incoming wave: 200 ms/tile + 0..165 ms bottom-right->top-left stagger
- *    (365 ms total, matching real Lumia 367 ms). */
+ *  - Outgoing: 200 ms smooth ease-in cubic-bezier(0.42, 0.0, 1.0, 1.0) (t^2 feel).
+ *  - EXIT_BACK: outgoing rotates +78° (right edge recedes -Z) around (0.0, 0.5),
+ *    60 ms dark gap, NO All Apps sweep, Start tiles swing in from +Z (-68° -> 0°,
+ *    pz = 0) with the Lumia exponential settle curve.
+ *  - EXIT_HOME: outgoing rotates -72° (right edge swings +Z, tx -6% W) around
+ *    (0.06, 0.5), 60 ms dark gap, All Apps column at x=1.0W rotates around x=0
+ *    from +90° -> 0° in 220 ms (drawn in front of recessed tiles), Start tiles
+ *    begin +70 ms into the sweep swinging in from -Z (+68° -> 0°, hinge at
+ *    x=0, pz=-0.038*eye).
+ *  - Incoming wave: pitch-based stagger (28 ms/row bottom->top, 48 ms/col
+ *    right->left) + 200 ms/tile Lumia exp(-2.649*u) settle curve. */
 #define WP81_EXIT_OUT_MS		200u
 #define WP81_EXIT_GAP_MS		60u
 #define WP81_EXIT_BACK_DEG		78.0f
 #define WP81_EXIT_HOME_DEG		-72.0f
 #define WP81_EXIT_HOME_TX		-0.06f
 #define WP81_EXIT_HOME_PIVOT_X		0.06f
-#define WP81_APPLIST_SWEEP_MS		290u
-#define WP81_APPLIST_OVERLAP_MS		50u
+#define WP81_APPLIST_SWEEP_MS		240u
+#define WP81_APPLIST_OVERLAP_MS		55u
+#define WP81_APPLIST_DEG		90.0f
+#define WP81_APPLIST_SEARCH_ALPHA	0.35f
 #define WP81_TILE_IN_MS			200.0f
-#define WP81_TILE_STAGGER_MS		165.0f
+#define WP81_TILE_ROW_MS		28.0f
+#define WP81_TILE_LEFT_MS		48.0f
 #define WP81_TILE_IN_BACK_DEG		-68.0f
 #define WP81_TILE_IN_HOME_DEG		68.0f
-#define WP81_TILE_IN_HOME_Z		-0.035f
-#define WP81_TILE_IN_BACK_DX		0.0f
-#define WP81_TILE_IN_HOME_DX		0.015f
-#define WP81_APPLIST_DEG		72.0f
-#define WP81_APPLIST_START_X		0.06f
-#define WP81_APPLIST_END_X		1.08f
+#define WP81_TILE_IN_HOME_Z		-0.038f
 
 enum exit_mode { EXIT_NONE = 0, EXIT_BACK = 1, EXIT_HOME = 2 };
 #define LAUNCH_BEZIER_X1	0.2f
@@ -2534,10 +2534,13 @@ static bool anims_step(struct zt_server *server, uint32_t now) {
 				e = 1.0f - u2 * u2;
 			}
 			if (a->wp_exit_in) {
-				e = cubic_bezier(0.55f, 0.0f, 0.90f, 0.35f, t);
+				/* Smooth WP 8.1 accelerating exit (t^2 feel, no dead pause + snap) */
+				e = cubic_bezier(0.42f, 0.0f, 1.0f, 1.0f, t);
 			}
 			if (a->wp_sweep_out) {
-				e = cubic_bezier(0.25f, 0.55f, 0.45f, 1.0f, t);
+				/* WP 8.1 All Apps 90°->0° ease-out matched to Lumia e3 & video2 B03/B07:
+				 * 56% W at 60 ms (tiles enter at +55 ms), 80% W at 100 ms, 93% W at 140 ms. */
+				e = cubic_bezier(0.35f, 0.52f, 0.55f, 1.0f, t);
 			}
 			if (a->wp_open_spring) {
 				/* Measured from WP 8.1 VM capture (open_0): peaks ~+8.4% at ~60ms, settles by ~240ms */
@@ -14584,6 +14587,8 @@ static float start_out_ms(struct zt_server *server) {
 		TILE_TAPPED_WAIT_MS + TILE_TAPPED_LIFE_MS;
 }
 
+static float wp81_tile_delay(struct zt_server *server, int i);
+
 static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 	if (!away && !server->start_back) {
 		server->turn_seed = (uint32_t)rand();
@@ -14598,7 +14603,20 @@ static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 	server->out_ms = start_out_ms(server);
 	if (!away) {
 		if (server->exit_mode != EXIT_NONE) {
-			server->return_ms = WP81_TILE_IN_MS + WP81_TILE_STAGGER_MS;
+			float max_d = 0.0f;
+			double visible = (double)area_h(server);
+			for (int i = 0; i < server->n_tiles; i++) {
+				struct tile *t = &server->tiles[i];
+				bool vis = start_land(server) ?
+					(t->x + land_start_x(server) - server->scroll + t->w > 0 &&
+					 t->x + land_start_x(server) - server->scroll < view_w(server)) :
+					(t->y + t->h > server->scroll && t->y < server->scroll + visible);
+				if (vis) {
+					float d = wp81_tile_delay(server, i);
+					if (d > max_d) max_d = d;
+				}
+			}
+			server->return_ms = max_d + WP81_TILE_IN_MS;
 			server->start_t = 1.0f;
 		} else {
 			/* long enough for the top row's left tile, the last one */
@@ -27462,25 +27480,27 @@ static float turn_pitch(struct zt_server *server) {
 	return 2.0f * (float)server->width / (float)(server->units > 0 ? server->units : 6);
 }
 
+static float wp81_tile_delay(struct zt_server *server, int i) {
+	struct tile *t = &server->tiles[i];
+	float bottom = (float)server->turn_bottom;
+	float row = (bottom - (float)(t->y + t->h)) / turn_pitch(server);
+	if (row < 0.0f) row = 0.0f;
+	float cx = start_land(server) ?
+		(float)((t->x + land_start_x(server) - server->scroll + t->w / 2) / (double)view_w(server)) :
+		(float)((t->x + t->w / 2) / (double)server->width);
+	float left = (0.75f - cx) / 0.5f;
+	left = left < 0.0f ? 0.0f : left > 1.0f ? 1.0f : left;
+	float d = row * WP81_TILE_ROW_MS + left * WP81_TILE_LEFT_MS;
+	return d < 0.0f ? 0.0f : d;
+}
+
 static float tile_turn(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	if (server->start_back && server->exit_mode != EXIT_NONE) {
 		if (server->start_t <= 0.0001f) return 0.0f;
 		if (server->start_t >= 0.999f) return 1.0f;
-		/* 1:1 WP 8.1 bottom-right -> top-left diagonal wave (Lumia 367 ms) */
-		float vh = (float)area_h(server);
-		float vw = (float)view_w(server);
-		float row_norm = start_land(server) ?
-			((float)(t->y + t->h) / fmaxf(1.0f, vh)) :
-			((float)(t->y + t->h - server->scroll) / fmaxf(1.0f, vh));
-		float col_norm = start_land(server) ?
-			((float)(t->x + land_start_x(server) - server->scroll + t->w / 2) / fmaxf(1.0f, vw)) :
-			((float)(t->x + t->w / 2) / fmaxf(1.0f, (float)server->width));
-		if (row_norm < 0.0f) row_norm = 0.0f;
-		if (row_norm > 1.0f) row_norm = 1.0f;
-		if (col_norm < 0.0f) col_norm = 0.0f;
-		if (col_norm > 1.0f) col_norm = 1.0f;
-		float delay = ((1.0f - row_norm) * 0.70f + (1.0f - col_norm) * 0.30f) * WP81_TILE_STAGGER_MS;
+		/* 1:1 WP 8.1 pitch-based bottom-right -> top-left wave */
+		float delay = wp81_tile_delay(server, i);
 		float back = (1.0f - server->start_t) * server->return_ms;
 		float p = (back - delay) / WP81_TILE_IN_MS;
 		p = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
@@ -27644,25 +27664,29 @@ static float turn_place(struct zt_server *server, float m[16], float x, float y,
 		shade = (0.7f + 0.3f * cosf(angle * (float)M_PI / 180.0f)) *
 			(u <= 0 ? 0.0f : u < 0.08f ? u / 0.08f : 1.0f);
 	} else if (server->start_back && server->exit_mode != EXIT_NONE) {
-		/* 1:1 WP 8.1 Start tile return (mirrored Z-depth for BACK vs HOME):
-		 *  - EXIT_BACK: from +Z (right edge closest, R/L ~1.11->1.00), solid opaque
-		 *  - EXIT_HOME: from -Z (right edge farthest, R/L ~0.92->1.00), solid opaque */
+		/* 1:1 WP 8.1 Start tile return using the measured Lumia exponential
+		 * settle curve (shared hinge at screen x=0):
+		 *  - EXIT_BACK: from +Z (-68° -> 0°, pz = 0, R/L ~1.12 -> 1.00)
+		 *  - EXIT_HOME: from -Z (+68° -> 0°, hinge (0, -0.038*eye), R/L ~0.87 -> 1.00) */
 		if (turn >= 0.999f) {
 			mat_identity(m);
 			return 0.0f;
 		}
 		float u = 1.0f - turn;
-		float inv = 1.0f - u;
-		float rem = inv * inv * inv * inv;	/* crisp WP 8.1 quartic-out settle */
+		float land = u <= 0.5f ? 1.0f : 1.0f - smooth01((u - 0.5f) / 0.5f);
+		float rem = expf(-2.649f * u) * powf(1.0f - (u < 0.5f ? u : 0.5f), 0.165f) * land;
 		if (server->exit_mode == EXIT_HOME) {
 			angle = WP81_TILE_IN_HOME_DEG * rem;
-			z = WP81_TILE_IN_HOME_Z * server->eye * rem;
-			dx = WP81_TILE_IN_HOME_DX * (float)view_w(server) * rem;
-		} else {
-			angle = WP81_TILE_IN_BACK_DEG * rem;
-			z = 0.0f;
-			dx = WP81_TILE_IN_BACK_DX * (float)view_w(server) * rem;
+			float pz = WP81_TILE_IN_HOME_Z * server->eye;
+			mat_identity(m);
+			mat_translate3(m, 0.0f, y + h / 2, pz);
+			mat_rotate_y(m, angle);
+			mat_translate3(m, x + w / 2, 0.0f, -pz);
+			return 1.0f;
 		}
+		angle = WP81_TILE_IN_BACK_DEG * rem;
+		z = 0.0f;
+		dx = 0.0f;
 		shade = 1.0f;
 	} else {
 		/* gathering speed all the way: nothing for a moment, then gone */
@@ -31002,7 +31026,7 @@ static void render_frame(struct zt_server *server) {
 		exit_out_alpha = p < 0.55f ? 1.0f : p >= 1.0f ? 0.0f : 1.0f - (p - 0.55f) / 0.45f;
 	} else if (server->exit_mode == EXIT_HOME && (server->leaving || server->exit_snap_active)) {
 		float p = server->exit_prog;
-		exit_out_alpha = p < 0.85f ? 1.0f : p >= 1.0f ? 0.0f : 1.0f - (p - 0.85f) / 0.15f;
+		exit_out_alpha = p < 0.80f ? 1.0f : p >= 1.0f ? 0.0f : 1.0f - (p - 0.80f) / 0.20f;
 	}
 	/* (the app's area in the view: drawn with view_begin) */
 	struct app_draw draw = { .server = server, .x = area_x(server), .y = area_y(server) - server->app_lift, .scale = 1.0f,
@@ -31598,18 +31622,20 @@ static void render_frame(struct zt_server *server) {
 		desk_pass_end(server, desk_dk);
 		}	/* desk: per-desktop pass */
 	}
-	/* WP 8.1 HOME_EXIT All Apps column sweep: runs in front of recessed -Z Start tiles
-	 * and stays visible during the initial 67 ms before the first Start tile starts. */
+	/* WP 8.1 HOME_EXIT All Apps column sweep: the column sits at its true resting
+	 * page X (view_w + LIST_LEFT) and rotates around screen x=0 from +90° -> 0°
+	 * in 220 ms (exact 0.7 px match to video2 B03/B07/B13 & Lumia 1080p), drawn
+	 * in front of the recessed incoming Start tiles. */
 	if (!server->splash && !lock_covers && !retro_on(server) && server->exit_applist_on &&
 			server->exit_applist_alpha > 0.01f && !start_land(server) &&
 			server->page < 0.5f && server->n_items > 0 && !app_covers && !switcher_covers) {
 		view_begin(server);
 		float st = server->exit_applist_t;
-		float lx = (WP81_APPLIST_START_X + (WP81_APPLIST_END_X - WP81_APPLIST_START_X) * st) *
-			(float)view_w(server);
 		float angle = WP81_APPLIST_DEG * (1.0f - st);
-		float sa = st < 0.85f ? 1.0f : st >= 1.0f ? 0.0f : 1.0f - (st - 0.85f) / 0.15f;
+		float sa = st < 0.90f ? 1.0f : st >= 1.0f ? 0.0f : 1.0f - (st - 0.90f) / 0.10f;
 		sa *= server->exit_applist_alpha;
+		float vw = (float)view_w(server);
+		float item_x = vw + (float)LIST_LEFT;
 		float top_lim = (float)area_y(server);
 		float bot_lim = (float)view_h(server) - (float)inset_bottom(server);
 		for (int i = 0; i < server->n_items; i++) {
@@ -31619,24 +31645,25 @@ static void render_frame(struct zt_server *server) {
 			if (y > bot_lim || y + LIST_ICON < top_lim) continue;
 			float m[16], iw = (float)it->layer.w;
 			mat_identity(m);
-			mat_translate(m, lx, y + LIST_ICON / 2.0f);
+			mat_translate(m, 0.0f, y + LIST_ICON / 2.0f);
 			mat_rotate_y(m, angle);
-			mat_translate(m, 0.0f, -LIST_ICON / 2.0f);
+			mat_translate(m, item_x, -LIST_ICON / 2.0f);
 			mat_scale(m, iw, LIST_ICON);
 			quad(server, GL_TEXTURE_2D, it->layer.tex, m, sa, true, false,
 				(float)it->layer.pw / it->layer.tw, (float)it->layer.ph / it->layer.th);
 		}
 		if (server->round_search.tex) {
-			float sx = lx - (float)LIST_LEFT + SEARCH_X - ROUND / 2.0f;
+			float sx = vw + (float)SEARCH_X - ROUND / 2.0f;
 			float sy = (float)search_box_y(server);
 			if (sy + server->round_search.h > area_y(server)) {
 				float sm[16];
 				mat_identity(sm);
-				mat_translate(sm, sx, sy + (float)server->round_search.h / 2.0f);
+				mat_translate(sm, 0.0f, sy + (float)server->round_search.h / 2.0f);
 				mat_rotate_y(sm, angle);
-				mat_translate(sm, 0.0f, (float)-server->round_search.h / 2.0f);
+				mat_translate(sm, sx, (float)-server->round_search.h / 2.0f);
 				mat_scale(sm, (float)server->round_search.w, (float)server->round_search.h);
-				quad(server, GL_TEXTURE_2D, server->round_search.tex, sm, sa, true, false,
+				quad(server, GL_TEXTURE_2D, server->round_search.tex, sm,
+					sa * WP81_APPLIST_SEARCH_ALPHA, true, false,
 					(float)server->round_search.pw / server->round_search.tw,
 					(float)server->round_search.ph / server->round_search.th);
 			}
