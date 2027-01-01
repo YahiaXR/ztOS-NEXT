@@ -1,0 +1,451 @@
+--- /tmp/ztos_alarms_backup_20261229_034840/files/root/ztmetro-build/ztmetro.c	2026-12-29 02:29:41.896783699 +0000
++++ /root/ztmetro-build/ztmetro.c	2026-12-29 20:12:43.398525454 +0000
+@@ -327,6 +327,7 @@
+ 	TK_GENERIC = 0,		/* Iconic + Flip (notifications or ztos-live signals) */
+ 	TK_PEOPLE,		/* WP 8.1 3x3 (M) / 3x6 (W) photo grid with cell flips/slides */
+ 	TK_CLOCK,		/* WP 8.1 Clock / Alarms tile */
++	TK_ALARMS,		/* WP81_ALARMS_PATCH: 3-state WP 8.1 Alarms Live Tile */
+ 	TK_CALENDAR,		/* WP 8.1 Calendar tile (day glyph + event/date flip) */
+ 	TK_WEATHER,		/* WP 8.1 Weather tile (temp/icon + 3-day forecast back) */
+ 	TK_GALLERY,		/* WP 8.1 Gallery photo peek/drift tile */
+@@ -1165,6 +1166,19 @@
+ 	double dialog_btn_y, dialog_btn_h;
+ 	bool dialog_stacked;
+ 	struct zt_layer dialog_layer;
++	/* WP 8.1 Alarms integration */
++	bool alarm_soon;
++	bool alarm_open;
++	bool alarm_picker_open;
++	float alarm_y;
++	float alarm_picker_t;
++	double alarm_h;
++	uint32_t alarm_id;
++	int alarm_snooze_min;
++	int alarm_press;
++	char alarm_time[32];
++	char alarm_name[64];
++	struct zt_layer alarm_layer;
+ 	/* colour temperature: every pixel multiplied by this */
+ 	int tone_k;			/* Kelvin; 6500 is no change */
+ 	GLuint tone_tex;
+@@ -6455,7 +6469,52 @@
+ 		strcasestr(t->live_lines[0], "off") != t->live_lines[0];
+ }
+ 
++
++/* Crisp WP 8.1 white monochrome twin-bell alarm clock glyph. */
++static void draw_twin_bell_icon(cairo_t *cr, double cx, double cy, double size) {
++	double r = size * 0.34;
++	double body_y = cy + size * 0.072;
++	double lw = size * 0.082;
++	if (lw < 1.3) lw = 1.3;
++	cairo_save(cr);
++	cairo_new_path(cr);
++	cairo_set_source_rgb(cr, 1, 1, 1);
++	/* Two solid ear-bells */
++	for (int side = -1; side <= 1; side += 2) {
++		double ang = side < 0 ? (-M_PI * 0.72) : (-M_PI * 0.28);
++		double bx = cx + cos(ang) * (r * 1.29);
++		double by = body_y + sin(ang) * (r * 1.29);
++		cairo_save(cr);
++		cairo_translate(cr, bx, by);
++		cairo_rotate(cr, side * 0.62);
++		cairo_arc(cr, 0, 0, r * 0.43, M_PI, 0);
++		cairo_close_path(cr);
++		cairo_fill(cr);
++		cairo_restore(cr);
++	}
++	/* Circular clock face */
++	cairo_set_line_width(cr, lw);
++	cairo_new_path(cr);
++	cairo_arc(cr, cx, body_y, r, 0, 2 * M_PI);
++	cairo_stroke(cr);
++	/* Crisp 90 deg L-shaped hands (12 and 3 o'clock) */
++	cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
++	cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
++	cairo_move_to(cr, cx, body_y - r * 0.56);
++	cairo_line_to(cr, cx, body_y);
++	cairo_line_to(cr, cx + r * 0.54, body_y);
++	cairo_stroke(cr);
++	cairo_restore(cr);
++}
++
++static void draw_lock_clock(struct zt_server *server);
++static void screen_set(struct zt_server *server, bool on);
++static void activity(struct zt_server *server);
++
+ static enum tile_kind tile_classify(const struct tile *t) {
++	if (strcasestr(t->command, "ztalarms") || strcasecmp(t->label, "Alarms") == 0) {
++		return TK_ALARMS;
++	}
+ 	if (strcasestr(t->command, "ztcontacts") || strcasecmp(t->label, "People") == 0) {
+ 		return TK_PEOPLE;
+ 	}
+@@ -6509,7 +6568,7 @@
+ 	if (t->size == TILE_SMALL) {
+ 		return false;
+ 	}
+-	if (t->kind == TK_DISCORD_COUNT || t->kind == TK_PEOPLE || t->kind == TK_SPOTIFY) {
++	if (t->kind == TK_DISCORD_COUNT || t->kind == TK_PEOPLE || t->kind == TK_SPOTIFY || t->kind == TK_ALARMS) {
+ 		return false;	/* Discord is count-only; People/Spotify animate GPU grids directly */
+ 	}
+ 	if (t->kind == TK_CLOCK || t->kind == TK_CALENDAR) {
+@@ -7434,6 +7493,36 @@
+ 	struct tm tm;
+ 	localtime_r(&now_t, &tm);
+ 
++	if (t->kind == TK_ALARMS) {
++		/* 3 exact WP 8.1 Alarms Live Tile states (front-only, never flips):
++		 *  1. No active alarms: no badge, bottom-left "Alarms"
++		 *  2. Active > 24h away: top-right "On", bottom-left "Alarms"
++		 *  3. Active <= 24h away: top-right "On", bottom-left next time (e.g. "7:34 PM") */
++		bool is_on = (t->live && strcasecmp(t->live_badge, "On") == 0);
++		const char *label = (t->live && t->live_title[0]) ? t->live_title : "Alarms";
++		if (t->size == TILE_SMALL) {
++			draw_twin_bell_icon(cr, t->w * 0.5, t->h * 0.5, t->h * 0.58);
++			if (is_on) {
++				cairo_arc(cr, t->w - 10, 10, 3.5, 0, 2 * M_PI);
++				cairo_fill(cr);
++			}
++			return;
++		}
++		draw_twin_bell_icon(cr, t->w * 0.5, t->h * 0.495, t->h * 0.415);
++		cairo_set_source_rgb(cr, 1, 1, 1);
++		if (is_on) {
++			const char *on_txt = "On";
++			const char *on_font = "Segoe UI, Selawik, Open Sans, sans-serif Bold";
++			double os = t->h * 0.165;
++			draw_text(cr, on_txt, on_font, os,
++				t->w * (1.0 - 0.068) - text_width(on_txt, on_font, os),
++				t->h * 0.015, 0, 0, false);
++		}
++		draw_text(cr, label, FONT_SEMIBOLD, t->h * 0.114,
++			t->w * 0.072, t->h * 0.788, t->w * 0.856, 0, false);
++		return;
++	}
++
+ 	if (t->kind == TK_CLOCK) {
+ 		t->clock_min = tm.tm_min;
+ 		char hm[16], sub[64];
+@@ -8424,6 +8513,16 @@
+ 	if (!t->live_from_cache) {
+ 		wp81_live_cache_save(t);
+ 	}
++	if (t->kind == TK_ALARMS) {
++		bool want = (t->live && (strcmp(t->live_lines[0], "soon") == 0 ||
++			(strcasecmp(t->live_badge, "On") == 0 && t->live_title[0] &&
++			 strcasecmp(t->live_title, "Alarms") != 0)));
++		if (want != server->alarm_soon) {
++			server->alarm_soon = want;
++			if (server->width > 0 && server->lock_layer.tex) draw_lock_clock(server);
++			damage(server);
++		}
++	}
+ 	tile_faces(server, i);
+ }
+ 
+@@ -11331,6 +11430,10 @@
+ 	cairo_set_source_rgb(cr, 1, 1, 1);
+ 	strftime(line, sizeof(line), "%H:%M", &tm);
+ 	draw_text(cr, line, FONT_LIGHT, 92, 16, H - 268, 0, 0, false);
++	if (server->alarm_soon) {
++		double cw = text_width(line, FONT_LIGHT, 92);
++		draw_twin_bell_icon(cr, 16 + cw + 18, H - 268 + 34, 24);
++	}
+ 	strftime(line, sizeof(line), "%A", &tm);
+ 	draw_text(cr, line, FONT_SEMILIGHT, 30, 20, H - 156, 0, 0, false);
+ 	strftime(line, sizeof(line), "%B %-d", &tm);
+@@ -19490,6 +19593,169 @@
+ 	damage(server);
+ }
+ 
++
++/* ---- WP 8.1 Alarm Ringing Overlay ---- */
++static const int ALARM_SNOOZE_MINS[5] = { 5, 10, 20, 30, 60 };
++static const char *const ALARM_SNOOZE_LABELS[5] = {
++	"5 minutes", "10 minutes", "20 minutes", "30 minutes", "1 hour"
++};
++
++static int alarm_snooze_idx(int mins) {
++	for (int i = 0; i < 5; i++) if (ALARM_SNOOZE_MINS[i] == mins) return i;
++	return 1;
++}
++
++static void alarm_send_daemon(const char *cmd) {
++	const char *rt = getenv("XDG_RUNTIME_DIR");
++	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++	if (fd < 0) return;
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/ztalarmsd.sock", rt ? rt : "/run/user/1000");
++	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
++		char line[128];
++		int n = snprintf(line, sizeof(line), "%s\n", cmd);
++		if (n > 0) (void)write(fd, line, (size_t)n);
++	}
++	close(fd);
++}
++
++static void alarm_layout(struct zt_server *server, double *out_h, double *out_box_y,
++		double *out_box_h, double *out_btn_y, double *out_btn_h) {
++	double h = (double)server->height;
++	double rest_h = round(h * 0.44);
++	if (rest_h < 340.0) rest_h = 340.0;
++	if (rest_h > 410.0) rest_h = 410.0;
++	double row_h = 46.0;
++	double box_y = 196.0;
++	double box_h = 42.0 + (5.0 * row_h - 42.0) * (double)server->alarm_picker_t;
++	double exp_h = box_y + 5.0 * row_h + 96.0;
++	if (exp_h > h - 40.0) exp_h = h - 40.0;
++	double panel_h = rest_h + (exp_h - rest_h) * (double)server->alarm_picker_t;
++	double btn_h = 44.0;
++	double btn_y = panel_h - 24.0 - btn_h;
++	if (out_h) *out_h = panel_h;
++	if (out_box_y) *out_box_y = box_y;
++	if (out_box_h) *out_box_h = box_h;
++	if (out_btn_y) *out_btn_y = btn_y;
++	if (out_btn_h) *out_btn_h = btn_h;
++}
++
++static void draw_alarm_overlay(struct zt_server *server) {
++	if (server->width <= 0 || server->height <= 0) return;
++	double w = (double)server->width;
++	double panel_h, box_y, box_h, btn_y, btn_h;
++	alarm_layout(server, &panel_h, &box_y, &box_h, &btn_y, &btn_h);
++	server->alarm_h = panel_h;
++
++	double pad = 18.0;
++	double cw = w - 2.0 * pad;
++	cairo_t *cr;
++	struct zt_buffer *buffer = zt_buffer_create(server, (int)w, (int)ceil(panel_h), &cr);
++
++	/* Flat #1F1F1F surface, sharp 90 deg corners */
++	cairo_set_source_rgb(cr, 0x1F / 255.0, 0x1F / 255.0, 0x1F / 255.0);
++	cairo_paint(cr);
++
++	/* White status bar at top */
++	status_row(server, cr, false, false, false, -1);
++
++	cairo_set_source_rgb(cr, 1, 1, 1);
++	draw_text(cr, "Alarm", FONT_SEMIBOLD, 26, pad, 56, cw, 0, false);
++	draw_text(cr, server->alarm_time[0] ? server->alarm_time : "7:00 AM", FONT_REGULAR, 17, pad, 108, cw, 0, false);
++	draw_text(cr, server->alarm_name[0] ? server->alarm_name : "Alarm", FONT_REGULAR, 17, pad, 130, cw, 0, false);
++
++	cairo_set_source_rgb(cr, 0x99 / 255.0, 0x99 / 255.0, 0x99 / 255.0);
++	draw_text(cr, "Snooze for", FONT_REGULAR, 14, pad, 172, cw, 0, false);
++
++	/* Snooze box / inline white + accent ListPicker */
++	double ar = ((server->accent >> 16) & 0xff) / 255.0;
++	double ag = ((server->accent >> 8) & 0xff) / 255.0;
++	double ab = (server->accent & 0xff) / 255.0;
++	if (server->alarm_picker_t <= 0.01f) {
++		cairo_set_source_rgb(cr, 0x1F / 255.0, 0x1F / 255.0, 0x1F / 255.0);
++		cairo_rectangle(cr, pad, box_y, cw, box_h);
++		cairo_fill(cr);
++		cairo_set_source_rgb(cr, 1, 1, 1);
++		cairo_set_line_width(cr, 2.5);
++		cairo_rectangle(cr, pad + 1.25, box_y + 1.25, cw - 2.5, box_h - 2.5);
++		cairo_stroke(cr);
++		draw_text(cr, ALARM_SNOOZE_LABELS[alarm_snooze_idx(server->alarm_snooze_min)],
++			FONT_REGULAR, 19, pad + 10.0, box_y + 9.0, cw - 20.0, 0, false);
++	} else {
++		cairo_set_source_rgb(cr, 1, 1, 1);
++		cairo_rectangle(cr, pad, box_y, cw, box_h);
++		cairo_fill(cr);
++		cairo_save(cr);
++		cairo_rectangle(cr, pad, box_y, cw, box_h);
++		cairo_clip(cr);
++		int sel = alarm_snooze_idx(server->alarm_snooze_min);
++		for (int i = 0; i < 5; i++) {
++			if (i == sel) cairo_set_source_rgb(cr, ar, ag, ab);
++			else cairo_set_source_rgb(cr, 0, 0, 0);
++			draw_text(cr, ALARM_SNOOZE_LABELS[i], FONT_REGULAR, 19,
++				pad + 12.0, box_y + i * 46.0 + 11.0, cw - 24.0, 0, false);
++		}
++		cairo_restore(cr);
++		cairo_set_source_rgb(cr, ar, ag, ab);
++		cairo_set_line_width(cr, 2.5);
++		cairo_rectangle(cr, pad + 1.25, box_y + 1.25, cw - 2.5, box_h - 2.5);
++		cairo_stroke(cr);
++	}
++
++	/* Side-by-side sharp white-bordered action buttons: snooze | dismiss */
++	double bgap = 14.0;
++	double bw = (cw - bgap) * 0.5;
++	for (int b = 0; b < 2; b++) {
++		double bx = pad + b * (bw + bgap);
++		bool held = (server->alarm_press == (b == 0 ? 2 : 3));
++		if (held) cairo_set_source_rgb(cr, ar, ag, ab);
++		else cairo_set_source_rgb(cr, 0x1F / 255.0, 0x1F / 255.0, 0x1F / 255.0);
++		cairo_rectangle(cr, bx, btn_y, bw, btn_h);
++		cairo_fill(cr);
++		cairo_set_source_rgb(cr, 1, 1, 1);
++		cairo_set_line_width(cr, 2.5);
++		cairo_rectangle(cr, bx + 1.25, btn_y + 1.25, bw - 2.5, btn_h - 2.5);
++		cairo_stroke(cr);
++		draw_text(cr, b == 0 ? "snooze" : "dismiss", FONT_SEMIBOLD, 17, bx, btn_y, bw, btn_h, true);
++	}
++
++	zt_buffer_show(server, &server->alarm_layer, buffer, cr, (int)w, (int)ceil(panel_h));
++}
++
++static void alarm_show(struct zt_server *server, uint32_t id, const char *time_s,
++		const char *name_s, int snooze_min) {
++	server->alarm_id = id;
++	snprintf(server->alarm_time, sizeof(server->alarm_time), "%s", time_s ? time_s : "Alarm");
++	snprintf(server->alarm_name, sizeof(server->alarm_name), "%s", name_s ? name_s : "Alarm");
++	server->alarm_snooze_min = ALARM_SNOOZE_MINS[alarm_snooze_idx(snooze_min)];
++	server->alarm_picker_open = false;
++	server->alarm_picker_t = 0.0f;
++	server->alarm_press = 0;
++	server->alarm_open = true;
++
++	/* Wake display immediately if off/asleep */
++	screen_set(server, true);
++	activity(server);
++
++	double h;
++	alarm_layout(server, &h, NULL, NULL, NULL, NULL);
++	server->alarm_h = h;
++	server->alarm_y = (float)-h;
++	draw_alarm_overlay(server);
++	animate(server, &server->alarm_y, 0.0f, 240, 0, false);
++	hap(server, HAP_TAP, HG_SYSTEM);
++	damage(server);
++}
++
++static void alarm_hide(struct zt_server *server) {
++	if (!server->alarm_open) return;
++	server->alarm_open = false;
++	server->alarm_picker_open = false;
++	server->alarm_press = 0;
++	animate(server, &server->alarm_y, (float)-server->alarm_h - 8.0f, 180, 0, false);
++	damage(server);
++}
++
+ #include "auth/prompt.c"
+ 
+ /* Remove user SDK/Android apps locally, or ask the authenticated package
+@@ -21195,6 +21461,54 @@
+ 		p->role = ROLE_NONE;
+ 		return;
+ 	}
++	if (server->alarm_open) {
++		double panel_h, box_y, box_h, btn_y, btn_h;
++		alarm_layout(server, &panel_h, &box_y, &box_h, &btn_y, &btn_h);
++		double pad = 18.0, cw = (double)server->width - 2.0 * pad;
++		double local_y = py - (double)server->alarm_y;
++		if (server->alarm_picker_open) {
++			if (px >= pad && px <= pad + cw && local_y >= box_y && local_y < box_y + 5.0 * 46.0) {
++				int idx = (int)((local_y - box_y) / 46.0);
++				if (idx >= 0 && idx < 5) {
++					server->alarm_snooze_min = ALARM_SNOOZE_MINS[idx];
++					hap(server, HAP_TAP, HG_SYSTEM);
++				}
++			}
++			server->alarm_picker_open = false;
++			animate(server, &server->alarm_picker_t, 0.0f, 190, 0, false);
++			draw_alarm_overlay(server);
++			damage(server);
++			p->role = ROLE_NONE;
++			return;
++		}
++		if (px >= pad && px <= pad + cw && local_y >= box_y && local_y <= box_y + box_h) {
++			hap(server, HAP_TAP, HG_SYSTEM);
++			server->alarm_picker_open = true;
++			animate(server, &server->alarm_picker_t, 1.0f, 200, 0, false);
++			draw_alarm_overlay(server);
++			damage(server);
++			p->role = ROLE_NONE;
++			return;
++		}
++		double bgap = 14.0, bw = (cw - bgap) * 0.5;
++		if (local_y >= btn_y && local_y <= btn_y + btn_h) {
++			if (px >= pad && px <= pad + bw) {
++				char cmd[64];
++				snprintf(cmd, sizeof(cmd), "snooze %u %d", server->alarm_id, server->alarm_snooze_min);
++				hap(server, HAP_TAP, HG_SYSTEM);
++				alarm_send_daemon(cmd);
++				alarm_hide(server);
++			} else if (px >= pad + bw + bgap && px <= pad + cw) {
++				char cmd[64];
++				snprintf(cmd, sizeof(cmd), "dismiss %u", server->alarm_id);
++				hap(server, HAP_TAP, HG_SYSTEM);
++				alarm_send_daemon(cmd);
++				alarm_hide(server);
++			}
++		}
++		p->role = ROLE_NONE;
++		return;
++	}
+ 	if (server->rot_phase != ROT_IDLE) {
+ 		p->role = ROLE_NONE;	/* the screen is turning: nothing is where it looks */
+ 		return;
+@@ -24051,6 +24365,29 @@
+ 			"stop sensor hub in this boot", "stop_sensorhub");
+ 	} else if (strncmp(line, "dialog_close", 12) == 0) {
+ 		dialog_close(server);
++	} else if (strncmp(line, "alarm-ring ", 11) == 0) {
++		char *f[4] = { line + 11, "", "", "10" };
++		for (int k = 1; k < 4; k++) {
++			char *bar = strchr(f[k - 1], '|');
++			if (!bar) break;
++			*bar = 0;
++			f[k] = bar + 1;
++		}
++		alarm_show(server, (uint32_t)strtoul(f[0], NULL, 10), f[1], f[2], atoi(f[3]));
++	} else if (strcmp(line, "alarm-hide") == 0) {
++		alarm_hide(server);
++	} else if (strncmp(line, "alarm-picker ", 13) == 0) {
++		server->alarm_picker_open = (atoi(line + 13) != 0);
++		animate(server, &server->alarm_picker_t, server->alarm_picker_open ? 1.0f : 0.0f, 180, 0, false);
++		draw_alarm_overlay(server);
++		damage(server);
++	} else if (strncmp(line, "alarm-icon ", 11) == 0) {
++		bool want = (atoi(line + 11) != 0);
++		if (want != server->alarm_soon) {
++			server->alarm_soon = want;
++			if (server->width > 0 && server->lock_layer.tex) draw_lock_clock(server);
++			damage(server);
++		}
+ 	} else if (strncmp(line, "dialog ", 7) == 0) {
+ 		/* dialog TITLE|TEXT|BTN1:ACT1|BTN2:ACT2 */
+ 		char *f[4] = { line + 7, "", "", "" };
+@@ -29305,6 +29642,28 @@
+ 	/* the colour temperature and the software brightness are not drawn here:
+ 	 * every quad is multiplied by them as it is drawn (frame_tint) */
+ 
++	if (server->alarm_open || (server->alarm_layer.tex && server->alarm_y > -(float)server->alarm_h + 1.0f)) {
++		if (animating(server, &server->alarm_picker_t)) {
++			draw_alarm_overlay(server);
++		}
++		glDisable(GL_SCISSOR_TEST);
++		glDisable(GL_DEPTH_TEST);
++		glEnable(GL_BLEND);
++		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++		server->alpha_mul = 1.0f;
++		server->quad_reveal = 1.0f;
++		server->quad_key[3] = 0.0f;
++		float t = server->alarm_h > 0.0 ? (server->alarm_y + (float)server->alarm_h) / (float)server->alarm_h : 0.0f;
++		if (t > 0.01f) {
++			float sm[16];
++			mat_identity(sm);
++			mat_scale(sm, server->width, server->height);
++			quad(server, GL_TEXTURE_2D, server->black_tex, sm, 0.58f * fminf(1.0f, t), false, false, 1.0f, 1.0f);
++		}
++		if (server->alarm_layer.tex) {
++			layer_draw(server, &server->alarm_layer, 0, roundf(server->alarm_y * server->scale) / server->scale, 1.0f);
++		}
++	}
+ 	if (server->record_until && (int32_t)(server->record_until - now) > 0) {
+ 		/* Read a smaller title region when debugging resume, and write each
+ 		 * image once. Per-pixel stdio used to stall the transition we measured. */
+@@ -30128,6 +30487,9 @@
+ 	server.toast_y = 0.0f;
+ 	server.dialog_h = 240;
+ 	server.dialog_y = -240.0f;
++	server.alarm_h = 400.0;
++	server.alarm_y = -420.0f;
++	server.alarm_snooze_min = 10;
+ 	server.drop_card = -1;
+ 	server.sw_pick_card = -1;
+ 	server.sw_gap_t = 1.0f;
