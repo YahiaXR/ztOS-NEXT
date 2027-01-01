@@ -314,34 +314,35 @@ static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define BACK_GAP_MS	TURN_GAP_MS	/* black between an app leaving and Start returning: the launch's gap (was 150) */
 #define APP_IN_MS	((uint32_t)g_app_in_ms)	/* an app swinging in from behind */
 #define APP_OUT_MS	250	/* and out, backward: away from the viewer */
-/* 1:1 Windows Phone 8.1 app closing choreography (emulator + Lumia 1080p):
- *  - Outgoing: 200 ms smooth ease-in cubic-bezier(0.42, 0.0, 1.0, 1.0) (t^2 feel).
- *  - EXIT_BACK: outgoing rotates +78° (right edge recedes -Z) around (0.0, 0.5),
- *    60 ms dark gap, NO All Apps sweep, Start tiles swing in from +Z (-68° -> 0°,
- *    pz = 0) with the Lumia exponential settle curve.
- *  - EXIT_HOME: outgoing rotates -72° (right edge swings +Z, tx -6% W) around
- *    (0.06, 0.5), 60 ms dark gap, All Apps column at x=1.0W rotates around x=0
- *    from +90° -> 0° in 220 ms (drawn in front of recessed tiles), Start tiles
- *    begin +70 ms into the sweep swinging in from -Z (+68° -> 0°, hinge at
- *    x=0, pz=-0.038*eye).
- *  - Incoming wave: pitch-based stagger (28 ms/row bottom->top, 48 ms/col
- *    right->left) + 200 ms/tile Lumia exp(-2.649*u) settle curve. */
-#define WP81_EXIT_OUT_MS		200u
-#define WP81_EXIT_GAP_MS		60u
-#define WP81_EXIT_BACK_DEG		78.0f
-#define WP81_EXIT_HOME_DEG		-72.0f
+/* 1:1 Windows Phone 8.1 app closing choreography (emulator + Lumia 1080p +
+ * real Lumia 820 60 fps RNSggiWpmxM):
+ *  - Outgoing: 240 ms smooth ease-in cubic-bezier(0.42, 0.0, 1.0, 1.0).
+ *  - Dark gap: 125 ms (Lumia 820 captures ~150 ms pure black).
+ *  - EXIT_BACK: outgoing rotates +80° (right edge recedes -Z) around (0.0, 0.5),
+ *    NO All Apps sweep, Start tiles swing in from +Z (-76° -> 0°, pz = 0) with
+ *    smooth (1-u)^2.2 deceleration, 3D turn shading, and crisp 10% fade-in.
+ *  - EXIT_HOME: outgoing rotates -74° (right edge swings +Z, tx -6% W) around
+ *    (0.06, 0.5), All Apps column at x=1.0W rotates around x=0 from +90° -> 0°
+ *    in 300 ms (drawn in front of recessed tiles), Start tiles begin +17 ms into
+ *    the sweep swinging in from -Z (+76° -> 0°, hinge x=0, pz=-0.055*eye*rem).
+ *  - Incoming wave: pitch-based stagger (38 ms/row bottom->top, 44 ms/col
+ *    right->left) + 270 ms/tile smooth (1-u)^2.2 settle curve. */
+#define WP81_EXIT_OUT_MS		240u
+#define WP81_EXIT_GAP_MS		125u
+#define WP81_EXIT_BACK_DEG		80.0f
+#define WP81_EXIT_HOME_DEG		-74.0f
 #define WP81_EXIT_HOME_TX		-0.06f
 #define WP81_EXIT_HOME_PIVOT_X		0.06f
-#define WP81_APPLIST_SWEEP_MS		240u
-#define WP81_APPLIST_OVERLAP_MS		55u
+#define WP81_APPLIST_SWEEP_MS		300u
+#define WP81_APPLIST_OVERLAP_MS		17u
 #define WP81_APPLIST_DEG		90.0f
 #define WP81_APPLIST_SEARCH_ALPHA	0.35f
-#define WP81_TILE_IN_MS			200.0f
-#define WP81_TILE_ROW_MS		28.0f
-#define WP81_TILE_LEFT_MS		48.0f
-#define WP81_TILE_IN_BACK_DEG		-68.0f
-#define WP81_TILE_IN_HOME_DEG		68.0f
-#define WP81_TILE_IN_HOME_Z		-0.038f
+#define WP81_TILE_IN_MS			270.0f
+#define WP81_TILE_ROW_MS		38.0f
+#define WP81_TILE_LEFT_MS		44.0f
+#define WP81_TILE_IN_BACK_DEG		-76.0f
+#define WP81_TILE_IN_HOME_DEG		76.0f
+#define WP81_TILE_IN_HOME_Z		-0.055f
 
 enum exit_mode { EXIT_NONE = 0, EXIT_BACK = 1, EXIT_HOME = 2 };
 #define LAUNCH_BEZIER_X1	0.2f
@@ -2538,9 +2539,9 @@ static bool anims_step(struct zt_server *server, uint32_t now) {
 				e = cubic_bezier(0.42f, 0.0f, 1.0f, 1.0f, t);
 			}
 			if (a->wp_sweep_out) {
-				/* WP 8.1 All Apps 90°->0° ease-out matched to Lumia e3 & video2 B03/B07:
-				 * 56% W at 60 ms (tiles enter at +55 ms), 80% W at 100 ms, 93% W at 140 ms. */
-				e = cubic_bezier(0.35f, 0.52f, 0.55f, 1.0f, t);
+				/* WP 8.1 All Apps 90°->0° ease-out matched to real Lumia 820 (ret_zoom)
+				 * over 300 ms: ~0.54 W at 66 ms, ~0.85 W at 132 ms, ~0.97 W at 200 ms. */
+				e = cubic_bezier(0.28f, 0.42f, 0.48f, 1.0f, t);
 			}
 			if (a->wp_open_spring) {
 				/* Measured from WP 8.1 VM capture (open_0): peaks ~+8.4% at ~60ms, settles by ~240ms */
@@ -27664,30 +27665,31 @@ static float turn_place(struct zt_server *server, float m[16], float x, float y,
 		shade = (0.7f + 0.3f * cosf(angle * (float)M_PI / 180.0f)) *
 			(u <= 0 ? 0.0f : u < 0.08f ? u / 0.08f : 1.0f);
 	} else if (server->start_back && server->exit_mode != EXIT_NONE) {
-		/* 1:1 WP 8.1 Start tile return using the measured Lumia exponential
-		 * settle curve (shared hinge at screen x=0):
-		 *  - EXIT_BACK: from +Z (-68° -> 0°, pz = 0, R/L ~1.12 -> 1.00)
-		 *  - EXIT_HOME: from -Z (+68° -> 0°, hinge (0, -0.038*eye), R/L ~0.87 -> 1.00) */
+		/* 1:1 WP 8.1 Start tile return using smooth (1-u)^2.2 deceleration
+		 * (shared hinge at screen x=0), 3D turn shading, and crisp 10% fade-in:
+		 *  - EXIT_BACK: from +Z (-76° -> 0°, pz = 0)
+		 *  - EXIT_HOME: from -Z (+76° -> 0°, hinge (0, -0.055*eye*rem)) */
 		if (turn >= 0.999f) {
 			mat_identity(m);
 			return 0.0f;
 		}
 		float u = 1.0f - turn;
-		float land = u <= 0.5f ? 1.0f : 1.0f - smooth01((u - 0.5f) / 0.5f);
-		float rem = expf(-2.649f * u) * powf(1.0f - (u < 0.5f ? u : 0.5f), 0.165f) * land;
+		float rem = powf(1.0f - u, 2.2f);
+		float fade_in = u <= 0.0f ? 0.0f : u < 0.10f ? u / 0.10f : 1.0f;
 		if (server->exit_mode == EXIT_HOME) {
 			angle = WP81_TILE_IN_HOME_DEG * rem;
-			float pz = WP81_TILE_IN_HOME_Z * server->eye;
+			float pz = WP81_TILE_IN_HOME_Z * server->eye * rem;
+			float light = 0.72f + 0.28f * cosf(angle * (float)M_PI / 180.0f);
 			mat_identity(m);
 			mat_translate3(m, 0.0f, y + h / 2, pz);
 			mat_rotate_y(m, angle);
 			mat_translate3(m, x + w / 2, 0.0f, -pz);
-			return 1.0f;
+			return light * fade_in;
 		}
 		angle = WP81_TILE_IN_BACK_DEG * rem;
 		z = 0.0f;
 		dx = 0.0f;
-		shade = 1.0f;
+		shade = (0.72f + 0.28f * cosf(angle * (float)M_PI / 180.0f)) * fade_in;
 	} else {
 		/* gathering speed all the way: nothing for a moment, then gone */
 		float right = (x + span / 2) / (float)view_w(server);	/* (the view's width) */
