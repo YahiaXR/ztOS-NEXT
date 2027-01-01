@@ -1,0 +1,2 @@
+# Infinix X662 PMIC regulator-haptic motor: grant input group + seat uaccess
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="regulator-haptic", GROUP="input", MODE="0660", TAG+="uaccess"

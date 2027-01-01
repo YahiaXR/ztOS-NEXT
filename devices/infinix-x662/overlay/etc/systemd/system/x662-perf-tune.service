@@ -1,0 +1,12 @@
+[Unit]
+Description=X662 Performance Tuning (zrnperfd performance profile, GPU devfreq, IRQ affinity)
+Wants=zrnperfd.service ztos-iald.service
+After=zrnperfd.service ztos-iald.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/x662-perf-tune
+
+[Install]
+WantedBy=multi-user.target

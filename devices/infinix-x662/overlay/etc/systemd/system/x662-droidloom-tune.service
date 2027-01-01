@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply X662 Android ActivityManager tuning to Droidloom
+After=droidloomd.service
+PartOf=droidloomd.service
+
+[Service]
+Type=oneshot
+User=zerone
+Environment=HOME=/home/zerone
+Environment=ADB_VENDOR_KEYS=/home/zerone/.android/adbkey
+ExecStart=/usr/local/sbin/x662-droidloom-tune
+RemainAfterExit=no

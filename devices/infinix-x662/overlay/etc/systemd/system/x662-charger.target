@@ -1,0 +1,6 @@
+[Unit]
+Description=X662 Offline Charging Mode
+Requires=local-fs.target systemd-modules-load.service
+After=local-fs.target systemd-modules-load.service
+AllowIsolate=yes
+Wants=x662-charger.service x662-usb-gadget.service

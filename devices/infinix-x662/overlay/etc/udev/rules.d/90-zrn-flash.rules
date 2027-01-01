@@ -1,0 +1,2 @@
+# rear flash as a torch: the shell, in group video, switches it
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="white:torch|white:flash", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"

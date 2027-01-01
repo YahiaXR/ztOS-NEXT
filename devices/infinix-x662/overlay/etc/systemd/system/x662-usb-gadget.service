@@ -1,0 +1,13 @@
+[Unit]
+Description=X662 USB ECM+ACM gadget
+DefaultDependencies=no
+After=sys-kernel-config.mount local-fs.target
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/x662-usb-gadget.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1 @@
+ACTION=="add|change", KERNEL=="mmcblk[0-9]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="kyber", ATTR{queue/read_ahead_kb}="128", ATTR{queue/nr_requests}="64", ATTR{queue/rq_affinity}="2", ATTR{queue/iostats}="0", ATTR{queue/add_random}="0"

@@ -1,0 +1,16 @@
+[Unit]
+Description=X662 Lightweight Offline Charging Indicator
+After=local-fs.target systemd-modules-load.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/x662-charger-ui.py
+Restart=on-failure
+RestartSec=1
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=x662-charger.target
