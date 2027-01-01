@@ -511,6 +511,7 @@ struct zt_toplevel {
     bool background_hidden;
 	bool introduced;	/* it has been in front before */
 	bool android_runtime;	/* resize Android layouts above the keyboard */
+	struct zt_toplevel *asker;	/* a file chooser: the app it was opened over, shown again after it */
 	bool droidloom_window;	/* shared droidloom-wayland client: never SIGTERM pid */
 	bool waydroid_ime;	/* Android IME visibility drives the host keyboard */
 	bool waydroid_boot;	/* temporary boot surface, never an app */
@@ -17795,6 +17796,10 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		return;
 	}
 	toplevel->mapped = true;
+	if (app_id && server->shown && server->shown != toplevel &&
+			(!strcmp(app_id, "ztfiles-pick") || !strcmp(app_id, "xdg-desktop-portal-gtk"))) {
+		toplevel->asker = server->shown;
+	}
     bool matches = true;
     if (app_id && !strncmp(app_id, "waydroid.", 9)) {
         android_window_command(server, app_id + 9, "waydroid",
@@ -17898,8 +17903,10 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (server->shown == toplevel) {
-		/* Closing an app lands on Start, as it does on the phone. */
-		show_toplevel(server, NULL);
+		/* Closing an app lands on Start, as it does on the phone; a file
+		 * chooser goes back to the app that asked. */
+		struct zt_toplevel *asker = toplevel->asker && toplevel->asker->mapped ? toplevel->asker : NULL;
+		show_toplevel(server, asker);
 		server->leaving = NULL;	/* its buffer is gone: nothing to swing out */
 	}
 	damage(server);
@@ -18007,6 +18014,10 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 		rot_freeze_end(server, false);
 	}
 	cf_forget(server, toplevel);	/* (no card points at it any more) */
+	struct zt_toplevel *other;
+	wl_list_for_each(other, &server->toplevels, link) {
+		if (other->asker == toplevel) other->asker = NULL;
+	}
 	if (server->lf_card == toplevel) {
 		server->lf_card = NULL;	/* (the launch flip's front face: gone) */
 	}
