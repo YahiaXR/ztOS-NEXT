@@ -311,23 +311,14 @@ static float g_tile_out_ms = 180.0f;
  * whole launch ~1.4x: the gap 110 -> 170, the app's swing 350 -> 520; `tilems gap N`, `tilems app N` */
 static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define TURN_GAP_MS	((uint32_t)g_turn_gap_ms)	/* black between Start leaving and an app arriving */
-#define BACK_GAP_MS	0u		/* minimal black beat between an app leaving and Start returning (was TURN_GAP_MS = 170) */
-#define BACK_OVERLAP_MS	40u		/* start incoming tiles during last ~20% of outgoing tilt (no black gap) */
+#define BACK_GAP_MS	TURN_GAP_MS	/* upstream ztOS main: launch's gap before Start returns */
+#define BACK_SPEED_UP	1.15f		/* 15% faster replay of upstream ztOS main BACK_CLOSE */
 #define APP_IN_MS	((uint32_t)g_app_in_ms)	/* an app swinging in from behind */
 #define APP_OUT_MS	250	/* and out, backward: away from the viewer */
-/* Lumia 820-paced BACK_CLOSE (keeps origin/main left-edge +80° outgoing app
- * & left-edge returning Start tiles with no All Apps sweep; tightened and
- * smoothed against scripts/anim/lumia-fit.json & ret_zoom.png): */
-#define BACK_OUT_MS		195u	/* crisp outgoing app exit (immediate onset, solid until p=0.80) */
-#define BACK_TILE_LIFE_MS	165.0f	/* snappy Lumia-paced per-tile settle without long crawl tail */
-#define BACK_TILE_ROW_MS	28.0f	/* tightened for tall 3-col displays */
-#define BACK_TILE_LEFT_MS	44.0f	/* full-width [0..1] column wave */
-#define BACK_TILE_SMALL_EARLY_MS 33.0f	/* exact Lumia 820 small-tile lead */
-#define BACK_TILE_JIT_START_MS	4.0f	/* subtle organic per-tile timing variation */
-#define BACK_TILE_JIT_SPEED	0.04f
 /* Windows Phone 8.1 HOME_EXIT choreography (Lumia 820 60 fps RNSggiWpmxM +
- * lumia-tracks.json + emulator 10-47-35), while BACK_CLOSE uses ztOS's
- * standard origin/main exit animation (with retained exit_snap_tex on unmap):
+ * lumia-tracks.json + emulator 10-47-35), while BACK_CLOSE uses upstream
+ * Zerone-Laboratories/ztOS main's exact exit animation sped up by 15%
+ * (with retained exit_snap_tex on unmap):
  *  - Outgoing (EXIT_HOME): 225 ms smooth ease-in cubic-bezier(0.42, 0.0, 1.0,
  *    1.0), held 100% solid bright until p=0.88, rotating -74° (right edge
  *    swings +Z, tx -6% W) around (0.06, 0.5).
@@ -625,7 +616,6 @@ struct zt_anim {
 	bool quart_out;			/* WP 8.1 volume expand/collapse: 1 - (1 - t)^4 */
 	bool wp_open_spring;		/* WP 8.1 volume initial open: fast drop + ~8% settle bounce */
 	bool wp_exit_in;		/* WP 8.1 exit: cubic-bezier(0.42, 0.0, 1.0, 1.0) */
-	bool back_exit_in;		/* BACK_CLOSE exit: cubic-bezier(0.22, 0.12, 0.88, 1.0) — no dead start */
 	bool wp_sweep_out;		/* WP 8.1 All Apps sweep: cubic-bezier(0.20, 0.20, 0.35, 1.0) */
 	bool queued;			/* set off after another on the same value: starts from where that left it */
 };
@@ -2413,17 +2403,6 @@ static void animate_wp_exit(struct zt_server *server, float *value, float to, ui
 	}
 }
 
-static void animate_back_exit(struct zt_server *server, float *value, float to, uint32_t duration,
-		uint32_t delay) {
-	animate(server, value, to, duration, delay, false);
-	for (int i = 0; i < MAX_ANIMS; i++) {
-		struct zt_anim *a = &server->anims[i];
-		if (a->active && a->value == value && a->to == to) {
-			a->back_exit_in = true;
-		}
-	}
-}
-
 static void animate_wp_sweep(struct zt_server *server, float *value, float to, uint32_t duration,
 		uint32_t delay) {
 	animate(server, value, to, duration, delay, false);
@@ -2571,10 +2550,6 @@ static bool anims_step(struct zt_server *server, uint32_t now) {
 			if (a->wp_exit_in) {
 				/* Smooth WP 8.1 accelerating exit (t^2 feel, no dead pause + snap) */
 				e = cubic_bezier(0.42f, 0.0f, 1.0f, 1.0f, t);
-			}
-			if (a->back_exit_in) {
-				/* Immediate onset BACK_CLOSE exit: moves ~5 deg on frame 1 at 60 Hz */
-				e = cubic_bezier(0.22f, 0.12f, 0.88f, 1.0f, t);
 			}
 			if (a->wp_sweep_out) {
 				/* WP 8.1 All Apps 90°->0° sweep matched to Lumia 820 ret_zoom + v1047_e2:
@@ -14628,8 +14603,6 @@ static float start_out_ms(struct zt_server *server) {
 
 static float wp81_tile_delay(struct zt_server *server, int i);
 static float wp81_tile_life(struct zt_server *server, int i);
-static float back_tile_delay(struct zt_server *server, int i);
-static float back_tile_life(struct zt_server *server, int i);
 
 static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 	if (!away && !server->start_back) {
@@ -14666,34 +14639,10 @@ static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 			server->return_ms = span_ms > WP81_TILE_IN_MS ? span_ms : WP81_TILE_IN_MS;
 			server->start_t = 1.0f;
 		} else {
-			/* Lumia 820-paced BACK_CLOSE return: compute exact span from
-			 * visible tiles only (never waits on offscreen rows), and
-			 * zero-base on the first visible tile's delay so there is no
-			 * dead black gap after the outgoing app clears. */
-			float min_delay = 1e9f, max_end = 0.0f;
-			double visible = (double)area_h(server);
-			for (int i = 0; i < server->n_tiles; i++) {
-				struct tile *t = &server->tiles[i];
-				bool vis = start_land(server) ?
-					(t->x + land_start_x(server) - server->scroll + t->w > 0 &&
-					 t->x + land_start_x(server) - server->scroll < view_w(server)) :
-					(t->y + t->h > server->scroll && t->y < server->scroll + visible);
-				if (vis) {
-					float d = back_tile_delay(server, i);
-					float end = d + back_tile_life(server, i);
-					if (d < min_delay) min_delay = d;
-					if (end > max_end) max_end = end;
-				}
-			}
-			if (min_delay > 1e8f) {
-				server->wp81_min_delay = 0.0f;
-				server->return_ms = BACK_TILE_LIFE_MS;
-			} else {
-				server->wp81_min_delay = min_delay;
-				float span_ms = max_end - min_delay;
-				server->return_ms = span_ms > BACK_TILE_LIFE_MS ? span_ms : BACK_TILE_LIFE_MS;
-			}
-			server->start_t = 1.0f;
+			/* Original upstream Zerone-Laboratories/ztOS main return schedule,
+			 * sped up by 15% (BACK_SPEED_UP = 1.15x). */
+			server->return_ms = (server->out_ms - TILE_TAPPED_WAIT_MS - TILE_TAPPED_LIFE_MS) /
+				BACK_SPEED_UP;
 		}
 	}
 	animate(server, &server->start_t, away ? 1.0f : 0.0f,
@@ -14985,31 +14934,31 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 					WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS +
 					(do_sweep ? WP81_APPLIST_OVERLAP_MS : 0u) + (uint32_t)server->return_ms);
 			} else {
-				/* EXIT_BACK: origin/main left-edge geometry (+80 deg) with crisp
-				 * Lumia 820 pacing (BACK_OUT_MS, immediate onset via back_exit_in,
-				 * solid until p=0.80, overlapped Start return with zero black gap). */
+				/* EXIT_BACK: exact upstream Zerone-Laboratories/ztOS main exit
+				 * animation (animate_rev over APP_OUT_MS, BACK_GAP_MS, turn_at
+				 * return schedule, left-edge hinge), sped up by 15%. */
 				server->exit_mode = EXIT_NONE;
 				server->exit_applist_on = false;
 				server->exit_applist_t = 0.0f;
 				server->exit_applist_alpha = 0.0f;
-				animate_back_exit(server, &server->app_angle, TURN_IN_DEG, BACK_OUT_MS, 0);
-				animate(server, &server->exit_prog, 1.0f, BACK_OUT_MS, 0, true);
-				animate_rev(server, &server->app_alpha, 0.0f, BACK_OUT_MS, 0);
-				uint32_t start_delay = BACK_OUT_MS > BACK_OVERLAP_MS ?
-					BACK_OUT_MS - BACK_OVERLAP_MS : 0u;
-				start_turn(server, false, start_delay + BACK_GAP_MS);
+				uint32_t back_out_ms = (uint32_t)lroundf((float)APP_OUT_MS / BACK_SPEED_UP);
+				uint32_t back_gap_ms = (uint32_t)lroundf((float)BACK_GAP_MS / BACK_SPEED_UP);
+				animate_rev(server, &server->app_angle, TURN_IN_DEG, back_out_ms, 0);
+				animate_rev(server, &server->app_alpha, 0.0f, back_out_ms, 0);
+				start_turn(server, false, back_out_ms + back_gap_ms);
 				home_flip_arm(server, previous,
-					start_delay + BACK_GAP_MS + (uint32_t)server->return_ms);
+					back_out_ms + back_gap_ms + (uint32_t)server->return_ms);
 			}
 		} else {
-			/* it closed with no retained frame: standard ztOS black gap, then Start */
+			/* it closed with no retained frame: upstream black gap (15% faster), then Start */
 			server->exit_mode = EXIT_NONE;
 			server->exit_applist_on = false;
 			server->exit_snap_active = false;
 			server->exit_snap_pending = false;
 			server->exit_snap_ok = false;
 			server->leaving = NULL;
-			start_turn(server, false, BACK_GAP_MS);
+			uint32_t back_gap_ms = (uint32_t)lroundf((float)BACK_GAP_MS / BACK_SPEED_UP);
+			start_turn(server, false, back_gap_ms);
 		}
 		cf_rebuild(server, false);	/* (landscape: the cover-flow as Start comes back) */
 		lf_end(server);		/* (a launch flip given up: Start is back) */
@@ -27578,8 +27527,12 @@ static float turn_at(struct zt_server *server, float rows_up, float left, bool s
 		/* each tile's own motion reversed in time, but set off on the
 		 * launch's schedule: the bottom row first, right before left, the
 		 * rows above after it (the owner, 2026-11-21: the whole launch
-		 * reversed brought the top row first) */
-		float back = (1.0f - server->start_t) * server->return_ms;
+		 * reversed brought the top row first). return_ms is divided by
+		 * BACK_SPEED_UP for EXIT_BACK, so scale back up to sample the
+		 * exact upstream schedule at 1.15x speed. */
+		float orig_return_ms = server->exit_mode == EXIT_NONE ?
+			server->return_ms * BACK_SPEED_UP : server->return_ms;
+		float back = (1.0f - server->start_t) * orig_return_ms;
 		float p = (back - start) / life;
 		p = p < 0 ? 0 : p > 1 ? 1 : p;
 		return 1.0f - p;
@@ -27618,28 +27571,6 @@ static float wp81_tile_life(struct zt_server *server, int i) {
 	return life < 120.0f ? 120.0f : life;
 }
 
-static float back_tile_delay(struct zt_server *server, int i) {
-	struct tile *t = &server->tiles[i];
-	float bottom = (float)server->turn_bottom;
-	float row = (bottom - (float)(t->y + t->h)) / turn_pitch(server);
-	if (row < 0.0f) row = 0.0f;
-	float cx = start_land(server) ?
-		(float)((t->x + land_start_x(server) - server->scroll + t->w / 2) / (double)view_w(server)) :
-		(float)((t->x + t->w / 2) / (double)server->width);
-	float left = 1.0f - cx;
-	left = left < 0.0f ? 0.0f : left > 1.0f ? 1.0f : left;
-	float d = row * BACK_TILE_ROW_MS + left * BACK_TILE_LEFT_MS;
-	if (t->size == TILE_SMALL) d -= BACK_TILE_SMALL_EARLY_MS;
-	d += BACK_TILE_JIT_START_MS * t->jit_start;
-	return d < 0.0f ? 0.0f : d;
-}
-
-static float back_tile_life(struct zt_server *server, int i) {
-	struct tile *t = &server->tiles[i];
-	float life = BACK_TILE_LIFE_MS * (1.0f + BACK_TILE_JIT_SPEED * t->jit_speed);
-	return life < 120.0f ? 120.0f : life;
-}
-
 static float tile_turn(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	if (server->start_back && server->exit_mode != EXIT_NONE) {
@@ -27649,17 +27580,6 @@ static float tile_turn(struct zt_server *server, int i) {
 		float delay = wp81_tile_delay(server, i) - server->wp81_min_delay;
 		if (delay < 0.0f) delay = 0.0f;
 		float life = wp81_tile_life(server, i);
-		float back = (1.0f - server->start_t) * server->return_ms;
-		float p = (back - delay) / life;
-		p = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
-		return 1.0f - p;
-	}
-	if (server->start_back) {
-		if (server->start_t <= 0.0001f) return 0.0f;
-		if (server->start_t >= 0.999f) return 1.0f;
-		float delay = back_tile_delay(server, i) - server->wp81_min_delay;
-		if (delay < 0.0f) delay = 0.0f;
-		float life = back_tile_life(server, i);
 		float back = (1.0f - server->start_t) * server->return_ms;
 		float p = (back - delay) / life;
 		p = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
@@ -27845,26 +27765,6 @@ static float turn_place(struct zt_server *server, float m[16], float x, float y,
 		mat_rotate_y(m, angle);
 		mat_translate3(m, x + w / 2.0f, 0.0f, R);
 		return shade;
-	} else if (server->start_back) {
-		/* origin/main left-edge hinge return, smoothed with a monotonic
-		 * Lumia 820-matched exponential settle (no kink, no end crawl,
-		 * crisp fade-in and subtle 3D cosine shading). */
-		if (turn >= 0.999f) {
-			mat_identity(m);
-			return 0.0f;
-		}
-		float u = 1.0f - turn;
-		u = u < 0.0f ? 0.0f : u > 1.0f ? 1.0f : u;
-		float right = (x + span / 2) / (float)view_w(server);
-		right = right < 0.0f ? 0.0f : right > 1.0f ? 1.0f : right;
-		float e = expf(-3.15f * u) * (1.0f - u * u);
-		float tail = u >= 1.0f ? 0.0f : powf(1.0f - u, 0.35f);
-		angle = -(float)TURN_OUT_DEG * e;
-		z = TILE_OUT_DEPTH * server->eye * e;
-		dx = -0.5f * (TILE_OUT_SWEEP_L + (TILE_OUT_SWEEP_R - TILE_OUT_SWEEP_L) * right) *
-			(float)view_w(server) * e * tail;
-		float fade_in = u <= 0.0f ? 0.0f : u < 0.04f ? smooth01(u / 0.04f) : 1.0f;
-		shade = (0.74f + 0.26f * cosf(angle * (float)M_PI / 180.0f)) * fade_in;
 	} else {
 		/* gathering speed all the way: nothing for a moment, then gone */
 		float right = (x + span / 2) / (float)view_w(server);	/* (the view's width) */
@@ -31259,15 +31159,11 @@ static void render_frame(struct zt_server *server) {
 	struct zt_toplevel *app = server->shown ? server->shown : server->leaving;
 	float exit_out_alpha = 1.0f;
 	bool exit_solid_out = (server->leaving || server->exit_snap_active) &&
-		(server->exit_mode != EXIT_NONE || animating(server, &server->exit_prog) ||
-		 server->exit_prog > 0.0f);
+		server->exit_mode != EXIT_NONE;
 	if (exit_solid_out) {
 		float p = server->exit_prog;
-		/* Keep outgoing app solid bright until edge-on; fade slightly earlier on
-		 * BACK_CLOSE (p=0.80) so it melts smoothly into overlapping Start tiles. */
-		float fade_start = server->exit_mode == EXIT_HOME ? 0.88f : 0.80f;
-		exit_out_alpha = p < fade_start ? 1.0f : p >= 1.0f ? 0.0f :
-			1.0f - (p - fade_start) / (1.0f - fade_start);
+		/* Keep outgoing HOME_EXIT app solid bright until edge-on (matches Lumia 820). */
+		exit_out_alpha = p < 0.88f ? 1.0f : p >= 1.0f ? 0.0f : 1.0f - (p - 0.88f) / 0.12f;
 	}
 	/* (the app's area in the view: drawn with view_begin) */
 	struct app_draw draw = { .server = server, .x = area_x(server), .y = area_y(server) - server->app_lift, .scale = 1.0f,
