@@ -315,34 +315,49 @@ static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define APP_IN_MS	((uint32_t)g_app_in_ms)	/* an app swinging in from behind */
 #define APP_OUT_MS	250	/* and out, backward: away from the viewer */
 /* 1:1 Windows Phone 8.1 app closing choreography (emulator + Lumia 1080p +
- * real Lumia 820 60 fps RNSggiWpmxM):
+ * real Lumia 820 60 fps slow-mo RNSggiWpmxM, 3.4 px RMS across 5 tiles):
  *  - Outgoing: 240 ms smooth ease-in cubic-bezier(0.42, 0.0, 1.0, 1.0).
  *  - Dark gap: 125 ms (Lumia 820 captures ~150 ms pure black).
  *  - EXIT_BACK: outgoing rotates +80° (right edge recedes -Z) around (0.0, 0.5),
- *    NO All Apps sweep, Start tiles swing in from +Z (-76° -> 0°, pz = 0) with
- *    smooth (1-u)^2.2 deceleration, 3D turn shading, and crisp 10% fade-in.
+ *    NO All Apps sweep, Start tiles swing in from +Z (-80° -> 0°) with a subtle
+ *    -0.085*W leftward glide (video1 B05 alarms_BL/photos_ML/cal_ML2), fast
+ *    exponential turn with zero-slope landing, 3D turn shading, and smooth fade-in.
  *  - EXIT_HOME: outgoing rotates -74° (right edge swings +Z, tx -6% W) around
  *    (0.06, 0.5), All Apps column at x=1.0W rotates around x=0 from +90° -> 0°
- *    in 300 ms (drawn in front of recessed tiles), Start tiles begin +17 ms into
- *    the sweep swinging in from -Z (+76° -> 0°, hinge x=0, pz=-0.055*eye*rem).
- *  - Incoming wave: pitch-based stagger (38 ms/row bottom->top, 44 ms/col
- *    right->left) + 270 ms/tile smooth (1-u)^2.2 settle curve. */
+ *    in 320 ms (soft 38 ms fade-in, gentler start curve), Start tiles begin
+ *    +28 ms into the sweep swinging in from -Z (+86° -> 0°, z=-0.055*eye) with
+ *    the Lumia 820's +0.245*W rightward overshoot glide that lingers as tiles
+ *    settle flat.
+ *  - Per-tile location choreography: pitch-based bottom-right -> top-left wave
+ *    across full screen width (44 ms/row, 82 ms/full-width), small 1x1 tiles
+ *    start 32 ms early & turn 18% faster, wide tiles carry +6% inertia,
+ *    subtle per-tile organic jitter, and depth-sorted draw order. */
 #define WP81_EXIT_OUT_MS		240u
 #define WP81_EXIT_GAP_MS		125u
 #define WP81_EXIT_BACK_DEG		80.0f
 #define WP81_EXIT_HOME_DEG		-74.0f
 #define WP81_EXIT_HOME_TX		-0.06f
 #define WP81_EXIT_HOME_PIVOT_X		0.06f
-#define WP81_APPLIST_SWEEP_MS		300u
-#define WP81_APPLIST_OVERLAP_MS		17u
+#define WP81_APPLIST_SWEEP_MS		320u
+#define WP81_APPLIST_OVERLAP_MS		28u
+#define WP81_APPLIST_FADE_MS		38u
 #define WP81_APPLIST_DEG		90.0f
 #define WP81_APPLIST_SEARCH_ALPHA	0.35f
-#define WP81_TILE_IN_MS			270.0f
-#define WP81_TILE_ROW_MS		38.0f
-#define WP81_TILE_LEFT_MS		44.0f
-#define WP81_TILE_IN_BACK_DEG		-76.0f
-#define WP81_TILE_IN_HOME_DEG		76.0f
+#define WP81_TILE_IN_MS			280.0f
+#define WP81_TILE_ROW_MS		44.0f
+#define WP81_TILE_LEFT_MS		82.0f
+#define WP81_TILE_SMALL_EARLY_MS	32.0f
+#define WP81_TILE_SMALL_LIFE_MUL	0.82f
+#define WP81_TILE_WIDE_LIFE_MUL		1.06f
+#define WP81_TILE_JIT_START_MS		6.0f
+#define WP81_TILE_JIT_SPEED		0.06f
+#define WP81_TILE_JIT_TRAVEL		0.06f
+#define WP81_TILE_IN_BACK_DEG		-80.0f
+#define WP81_TILE_IN_BACK_Z		-0.020f
+#define WP81_TILE_IN_BACK_DX		-0.085f
+#define WP81_TILE_IN_HOME_DEG		86.0f
 #define WP81_TILE_IN_HOME_Z		-0.055f
+#define WP81_TILE_IN_HOME_DX		0.245f
 
 enum exit_mode { EXIT_NONE = 0, EXIT_BACK = 1, EXIT_HOME = 2 };
 #define LAUNCH_BEZIER_X1	0.2f
@@ -2539,9 +2554,9 @@ static bool anims_step(struct zt_server *server, uint32_t now) {
 				e = cubic_bezier(0.42f, 0.0f, 1.0f, 1.0f, t);
 			}
 			if (a->wp_sweep_out) {
-				/* WP 8.1 All Apps 90°->0° ease-out matched to real Lumia 820 (ret_zoom)
-				 * over 300 ms: ~0.54 W at 66 ms, ~0.85 W at 132 ms, ~0.97 W at 200 ms. */
-				e = cubic_bezier(0.28f, 0.42f, 0.48f, 1.0f, t);
+				/* WP 8.1 All Apps 90°->0° ease-out matched to real Lumia 820 + e3_30_8:
+				 * enters visibly near ~0.12-0.20 W then glides smoothly across the grid. */
+				e = cubic_bezier(0.22f, 0.08f, 0.36f, 1.0f, t);
 			}
 			if (a->wp_open_spring) {
 				/* Measured from WP 8.1 VM capture (open_0): peaks ~+8.4% at ~60ms, settles by ~240ms */
@@ -14589,6 +14604,7 @@ static float start_out_ms(struct zt_server *server) {
 }
 
 static float wp81_tile_delay(struct zt_server *server, int i);
+static float wp81_tile_life(struct zt_server *server, int i);
 
 static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 	if (!away && !server->start_back) {
@@ -14604,7 +14620,7 @@ static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 	server->out_ms = start_out_ms(server);
 	if (!away) {
 		if (server->exit_mode != EXIT_NONE) {
-			float max_d = 0.0f;
+			float max_end = WP81_TILE_IN_MS;
 			double visible = (double)area_h(server);
 			for (int i = 0; i < server->n_tiles; i++) {
 				struct tile *t = &server->tiles[i];
@@ -14613,11 +14629,11 @@ static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 					 t->x + land_start_x(server) - server->scroll < view_w(server)) :
 					(t->y + t->h > server->scroll && t->y < server->scroll + visible);
 				if (vis) {
-					float d = wp81_tile_delay(server, i);
-					if (d > max_d) max_d = d;
+					float end = wp81_tile_delay(server, i) + wp81_tile_life(server, i);
+					if (end > max_end) max_end = end;
 				}
 			}
-			server->return_ms = max_d + WP81_TILE_IN_MS;
+			server->return_ms = max_end;
 			server->start_t = 1.0f;
 		} else {
 			/* long enough for the top row's left tile, the last one */
@@ -14878,7 +14894,8 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 					uint32_t sweep_delay = WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS;
 					animate_wp_sweep(server, &server->exit_applist_t, 1.0f,
 						WP81_APPLIST_SWEEP_MS, sweep_delay);
-					animate(server, &server->exit_applist_alpha, 1.0f, 1u, sweep_delay, true);
+					animate(server, &server->exit_applist_alpha, 1.0f,
+						WP81_APPLIST_FADE_MS, sweep_delay, true);
 					start_turn(server, false, sweep_delay + WP81_APPLIST_OVERLAP_MS);
 				} else {
 					start_turn(server, false, WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS);
@@ -27489,10 +27506,22 @@ static float wp81_tile_delay(struct zt_server *server, int i) {
 	float cx = start_land(server) ?
 		(float)((t->x + land_start_x(server) - server->scroll + t->w / 2) / (double)view_w(server)) :
 		(float)((t->x + t->w / 2) / (double)server->width);
-	float left = (0.75f - cx) / 0.5f;
+	/* Full-width [0..1] column stagger so 3-column grids differentiate every column & small tile */
+	float left = 1.0f - cx;
 	left = left < 0.0f ? 0.0f : left > 1.0f ? 1.0f : left;
 	float d = row * WP81_TILE_ROW_MS + left * WP81_TILE_LEFT_MS;
+	if (t->size == TILE_SMALL) d -= WP81_TILE_SMALL_EARLY_MS;
+	d += WP81_TILE_JIT_START_MS * t->jit_start;
 	return d < 0.0f ? 0.0f : d;
+}
+
+static float wp81_tile_life(struct zt_server *server, int i) {
+	struct tile *t = &server->tiles[i];
+	float life = WP81_TILE_IN_MS;
+	if (t->size == TILE_SMALL) life *= WP81_TILE_SMALL_LIFE_MUL;
+	else if (t->size == TILE_WIDE) life *= WP81_TILE_WIDE_LIFE_MUL;
+	life *= (1.0f + WP81_TILE_JIT_SPEED * t->jit_speed);
+	return life < 120.0f ? 120.0f : life;
 }
 
 static float tile_turn(struct zt_server *server, int i) {
@@ -27500,10 +27529,11 @@ static float tile_turn(struct zt_server *server, int i) {
 	if (server->start_back && server->exit_mode != EXIT_NONE) {
 		if (server->start_t <= 0.0001f) return 0.0f;
 		if (server->start_t >= 0.999f) return 1.0f;
-		/* 1:1 WP 8.1 pitch-based bottom-right -> top-left wave */
+		/* 1:1 Lumia WP 8.1 pitch/column/size-based bottom-right -> top-left wave */
 		float delay = wp81_tile_delay(server, i);
+		float life = wp81_tile_life(server, i);
 		float back = (1.0f - server->start_t) * server->return_ms;
-		float p = (back - delay) / WP81_TILE_IN_MS;
+		float p = (back - delay) / life;
 		p = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
 		return 1.0f - p;
 	}
@@ -27665,31 +27695,33 @@ static float turn_place(struct zt_server *server, float m[16], float x, float y,
 		shade = (0.7f + 0.3f * cosf(angle * (float)M_PI / 180.0f)) *
 			(u <= 0 ? 0.0f : u < 0.08f ? u / 0.08f : 1.0f);
 	} else if (server->start_back && server->exit_mode != EXIT_NONE) {
-		/* 1:1 WP 8.1 Start tile return using smooth (1-u)^2.2 deceleration
-		 * (shared hinge at screen x=0), 3D turn shading, and crisp 10% fade-in:
-		 *  - EXIT_BACK: from +Z (-76° -> 0°, pz = 0)
-		 *  - EXIT_HOME: from -Z (+76° -> 0°, hinge (0, -0.055*eye*rem)) */
+		/* 1:1 Lumia WP 8.1 Start tile return: decoupled exponential turn +
+		 * lingering horizontal glide with smooth zero-slope landings:
+		 *  - EXIT_HOME: from -Z (+86° -> 0°, z=-0.055*eye, dx=+0.245*W glide/overshoot)
+		 *    fitted to real Lumia 820 60fps slow-mo (3.4 px RMS across 5 tiles).
+		 *  - EXIT_BACK: from +Z (-80° -> 0°, z=-0.020*eye, dx=-0.085*W glide)
+		 *    matched to video1 B05 (alarms_BL/photos_ML/cal_ML2/weather_BR/games_MR). */
 		if (turn >= 0.999f) {
 			mat_identity(m);
 			return 0.0f;
 		}
 		float u = 1.0f - turn;
-		float rem = powf(1.0f - u, 2.2f);
-		float fade_in = u <= 0.0f ? 0.0f : u < 0.10f ? u / 0.10f : 1.0f;
+		float land_a = u <= 0.55f ? 1.0f : 1.0f - smooth01((u - 0.55f) / 0.45f);
+		float land_x = u <= 0.48f ? 1.0f : 1.0f - smooth01((u - 0.48f) / 0.52f);
+		float fade_in = u <= 0.0f ? 0.0f : u < 0.10f ? smooth01(u / 0.10f) : 1.0f;
+		float vw = (float)view_w(server);
+		float travel_jit = 1.0f + WP81_TILE_JIT_TRAVEL * jit_travel;
 		if (server->exit_mode == EXIT_HOME) {
-			angle = WP81_TILE_IN_HOME_DEG * rem;
-			float pz = WP81_TILE_IN_HOME_Z * server->eye * rem;
-			float light = 0.72f + 0.28f * cosf(angle * (float)M_PI / 180.0f);
-			mat_identity(m);
-			mat_translate3(m, 0.0f, y + h / 2, pz);
-			mat_rotate_y(m, angle);
-			mat_translate3(m, x + w / 2, 0.0f, -pz);
-			return light * fade_in;
+			angle = WP81_TILE_IN_HOME_DEG * expf(-3.50f * u) * land_a;
+			z = WP81_TILE_IN_HOME_Z * server->eye * expf(-5.00f * u) * (1.0f - u) * (1.0f - u);
+			dx = WP81_TILE_IN_HOME_DX * vw * travel_jit * expf(-3.00f * u) * land_x;
+			shade = (0.68f + 0.32f * cosf(angle * (float)M_PI / 180.0f)) * fade_in;
+		} else {
+			angle = WP81_TILE_IN_BACK_DEG * expf(-3.40f * u) * land_a;
+			z = WP81_TILE_IN_BACK_Z * server->eye * expf(-4.50f * u) * (1.0f - u) * (1.0f - u);
+			dx = WP81_TILE_IN_BACK_DX * vw * travel_jit * expf(-2.90f * u) * land_x;
+			shade = (0.78f + 0.22f * cosf(angle * (float)M_PI / 180.0f)) * fade_in;
 		}
-		angle = WP81_TILE_IN_BACK_DEG * rem;
-		z = 0.0f;
-		dx = 0.0f;
-		shade = (0.72f + 0.28f * cosf(angle * (float)M_PI / 180.0f)) * fade_in;
 	} else {
 		/* gathering speed all the way: nothing for a moment, then gone */
 		float right = (x + span / 2) / (float)view_w(server);	/* (the view's width) */
@@ -31276,12 +31308,15 @@ static void render_frame(struct zt_server *server) {
 			}
 			draw_order[i] = i;
 		}
-		if (false) {	/* (the return is the launch backwards: the launch's order) */
-			/* coming back, a tile still on its way passes behind those that
-			 * have landed: the ones with furthest to go are drawn first */
+		if (server->start_back && server->exit_mode != EXIT_NONE) {
+			/* Depth-sorted tile overlap during WP 8.1 return:
+			 *  - EXIT_HOME (z < 0): most-turned/deepest draw first (behind settled tiles)
+			 *  - EXIT_BACK (z > 0): settled draw first, closest swing in front */
+			bool behind = server->exit_mode == EXIT_HOME;
 			for (int i = 1; i < n; i++) {
 				int k = draw_order[i], j = i - 1;
-				for (; j >= 0 && turns[draw_order[j]] < turns[k]; j--) {
+				for (; j >= 0 && (behind ? (turns[draw_order[j]] < turns[k]) :
+						(turns[draw_order[j]] > turns[k])); j--) {
 					draw_order[j + 1] = draw_order[j];
 				}
 				draw_order[j + 1] = k;
