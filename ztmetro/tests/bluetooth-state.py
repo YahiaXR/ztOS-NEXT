@@ -60,6 +60,33 @@ class Bluetooth(unittest.TestCase):
         self.assertIsNone(low(set(), {'left': 0, 'right': 100}, 'l'))   # charging: no news
         self.assertEqual(low(set(), {'battery': 15}), 'Battery 15%')
 
+    def test_bluez_parts(self):
+        dev = '/org/bluez/hci0/dev_14_0A_29_F4_CA_3F'
+        objs = {
+            dev: {'org.bluez.Battery1': {'Percentage': 80}},
+            dev + '/battery_left': {
+                'org.bluez.Battery1': {'Identifier': 'left', 'Percentage': 80, 'Charging': True}},
+            dev + '/battery_right': {
+                'org.bluez.Battery1': {'Identifier': 'right', 'Percentage': 90, 'Charging': True}},
+            dev + '/battery_case': {
+                'org.bluez.Battery1': {'Identifier': 'case', 'Percentage': 90, 'Charging': False}},
+            '/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/battery_left': {
+                'org.bluez.Battery1': {'Identifier': 'left', 'Percentage': 10, 'Charging': False}},
+        }
+        self.assertEqual(bt['bluez_parts'](objs, dev),
+                         {'left': 80, 'right': 90, 'case': 90, 'charging': 'lr'})
+        # case charging and suffix fallback when Identifier is absent
+        objs_suffix = {
+            dev + '/battery_left': {'org.bluez.Battery1': {'Percentage': 20, 'Charging': False}},
+            dev + '/battery_case': {'org.bluez.Battery1': {'Percentage': 55, 'Charging': True}},
+        }
+        self.assertEqual(bt['bluez_parts'](objs_suffix, dev),
+                         {'left': 20, 'case': 55, 'charging': 'c'})
+        # out-of-range percentage ignored
+        self.assertEqual(bt['bluez_parts']({
+            dev + '/battery_left': {'org.bluez.Battery1': {'Identifier': 'left', 'Percentage': 255}}
+        }, dev), {})
+
 
 if __name__ == '__main__':
     unittest.main()

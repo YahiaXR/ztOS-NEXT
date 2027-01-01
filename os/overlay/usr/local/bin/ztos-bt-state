@@ -23,22 +23,30 @@ starts it. It listens to BlueZ and
 It does not search while a device is connected, unless asked to: searching
 costs the music its air time, and has hung the OnePlus 6's Bluetooth chip.
 """
+import fcntl
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 
 RUNTIME = os.environ.get('XDG_RUNTIME_DIR', '/tmp')
 STATE = RUNTIME + '/ztos-bt'
 SOCK = RUNTIME + '/ztos-bt.sock'
+LOCK = RUNTIME + '/ztos-bt.lock'
 SHELL = RUNTIME + '/ztmetro.ctl'
 LIVE = RUNTIME + '/ztos-live'
 DEMOLOOP = RUNTIME + '/ztos-demoloop.active'
+FALLBACK_SINKS = (
+    'effect_input.x662_speaker_dsp',
+    'alsa_output.platform-sound.HiFi__Speaker__sink',
+)
 SEARCH_SECONDS = 8
 LOW = 20            # percent: the earbuds' last step but none
 CARD_SECONDS = 6    # the shell's banner for a new connection, and a little
 MAC = re.compile(r'^([0-9A-F]{2}:){5}[0-9A-F]{2}$')
+FAST_PAIR_UUID = 'df21fe2c-2515-4fdb-8886-f12c4d67927c'
 
 # ---- Soundcore's protocol, over RFCOMM ------------------------------------
 # A packet: 5 bytes of direction, 2 of command, its whole length (2, little
@@ -119,6 +127,33 @@ def sc_mode_name(modes):
     return SC_MODE_NAMES[modes[0]] if modes and modes[0] < 3 else ''
 
 
+def bluez_parts(objects, path, battery_iface='org.bluez.Battery1'):
+    """Per-part Battery1 objects exposed under `path` (e.g. BlueZ Fast Pair)."""
+    out = {}
+    charging = []
+    prefix = path + '/'
+    for obj_path, ifaces in objects.items():
+        if not obj_path.startswith(prefix) or battery_iface not in ifaces:
+            continue
+        props = ifaces[battery_iface]
+        ident = str(props.get('Identifier', '')).strip().lower()
+        if not ident:
+            tail = obj_path[len(prefix):].lower()
+            ident = tail[8:] if tail.startswith('battery_') else tail
+        if ident not in ('left', 'right', 'case'):
+            continue
+        pct = props.get('Percentage')
+        if pct is not None:
+            level = int(pct)
+            if 0 <= level <= 100:
+                out[ident] = level
+        if props.get('Charging'):
+            charging.append(ident[0])
+    if charging:
+        out['charging'] = ''.join(ch for ch in 'lrc' if ch in charging)
+    return out
+
+
 def low_news(told, levels, charging=''):
     """What to say of levels that have become low, None for nothing. `told` is
     the set of those said already; one leaves it by being charged again."""
@@ -158,6 +193,33 @@ def ask(words):
     return 1 if text.startswith('error') else 0
 
 
+def restore_fallback_sink():
+    """When ztos-soundd is not running, restore the device DSP/speaker sink on BT disconnect."""
+    try:
+        sinks = subprocess.check_output(
+            ['pactl', 'list', 'short', 'sinks'],
+            stderr=subprocess.DEVNULL, text=True, timeout=2,
+        )
+        if any(line.split('\t')[1] == 'ztos-eq' for line in sinks.splitlines() if '\t' in line):
+            return
+        default_sink = subprocess.check_output(
+            ['pactl', 'get-default-sink'],
+            stderr=subprocess.DEVNULL, text=True, timeout=2,
+        ).strip()
+        if 'bluez_output' not in default_sink and default_sink:
+            return
+        names = {line.split('\t')[1] for line in sinks.splitlines() if '\t' in line}
+        for cand in FALLBACK_SINKS:
+            if cand in names:
+                subprocess.run(
+                    ['pactl', 'set-default-sink', cand],
+                    stderr=subprocess.DEVNULL, timeout=2,
+                )
+                return
+    except Exception:
+        pass
+
+
 # ---- the service ----------------------------------------------------------
 
 def serve():
@@ -165,6 +227,15 @@ def serve():
     import dbus.mainloop.glib
     import dbus.service
     from gi.repository import GLib
+
+    os.makedirs(RUNTIME, exist_ok=True)
+    lock_fh = open(LOCK, 'w')
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    lock_fh.write('%d\n' % os.getpid())
+    lock_fh.flush()
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
@@ -193,6 +264,7 @@ def serve():
             self.news = set()       # those the shell is still to hear of
             self.low = {}           # address -> the parts said to be low
             self.card_until = 0     # when the shell's banner is gone again
+            self.last_connected = False
             self.written = None
             self.pending = 0
 
@@ -258,11 +330,21 @@ def serve():
                 self.registered = {}
                 self.changed()
 
+        def check_news_parts(self, obj_path):
+            for dev_path in list(self.news):
+                if obj_path.startswith(dev_path + '/'):
+                    parts = bluez_parts(self.objects, dev_path, B + '.Battery1')
+                    if parts.get('left') is not None or parts.get('right') is not None:
+                        self.announce(dev_path)
+
         def added(self, path, interfaces):
-            self.objects.setdefault(str(path), {}).update(
+            path = str(path)
+            self.objects.setdefault(path, {}).update(
                 {str(i): dict(v) for i, v in interfaces.items()})
             if ADAPTER in interfaces:
                 self.come_back()
+            if B + '.Battery1' in interfaces:
+                self.check_news_parts(path)
             self.changed()
 
         def removed(self, path, interfaces):
@@ -285,6 +367,8 @@ def serve():
                 self.look(path, have)
             if interface == ADAPTER and values.get('Powered'):
                 self.come_back()
+            if interface == B + '.Battery1':
+                self.check_news_parts(path)
             if interface != DEVICE or set(values) - {'RSSI', 'ManufacturerData', 'ServiceData', 'TxPower'}:
                 self.changed()
 
@@ -329,8 +413,11 @@ def serve():
             if path not in self.up:
                 self.up.add(path)
                 self.news.add(path)
-                more = any(str(u) in SC_MODELS for u in d.get('UUIDs', []))
+                more = any(str(u).lower() in SC_MODELS or str(u).lower() == FAST_PAIR_UUID
+                           for u in d.get('UUIDs', []))
                 GLib.timeout_add_seconds(8 if more else 3, self.announce, path)
+                if bluez_parts(self.objects, path, B + '.Battery1'):
+                    self.check_news_parts(path + '/battery_')
             if not d.get('Paired') or not d.get('ServicesResolved') or path in self.links:
                 return
             service = next((str(u) for u in d.get('UUIDs', []) if str(u) in SC_MODELS), None)
@@ -431,7 +518,10 @@ def serve():
             self.pending = 0
             path = self.connected()
             d = self.objects[path][DEVICE] if path else {}
-            e = self.earbuds.get(path, {})
+            e = {}
+            if path:
+                e.update(bluez_parts(self.objects, path, B + '.Battery1'))
+                e.update({k: v for k, v in self.earbuds.get(path, {}).items() if v is not None})
             name = str(d.get('Alias', '')).replace('\n', ' ')
             battery = self.objects.get(path, {}).get(B + '.Battery1', {}).get('Percentage')
             sides = [e[k] for k in ('left', 'right') if e.get(k) is not None]
@@ -451,6 +541,9 @@ def serve():
             if text != self.written:
                 put(STATE, text)
                 self.written = text
+            if not path and self.last_connected:
+                restore_fallback_sink()
+            self.last_connected = bool(path)
             if path:
                 self.say_low(str(d.get('Address', '')), name,
                              {k: e.get(k) for k in ('left', 'right')} if sides else {'battery': battery},
