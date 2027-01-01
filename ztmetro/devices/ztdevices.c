@@ -628,23 +628,21 @@ static const struct device {
 	const char *what, *paths[4], *missing, *unit;
 	int radio;
 } devices[] = {
-	{ "Display", { "/sys/class/drm/card0-DSI-1", "/sys/class/drm/card1-DSI-1", "/sys/class/graphics/fb0" }, "no panel driver" },
-	{ "Display brightness", { "/sys/class/backlight/s9p-panel/brightness" }, "no backlight device: dimmed in software" },
-	{ "Graphics (Mali-G72)", { "/sys/class/devfreq/17500000.gpu", "/sys/bus/platform/drivers/panfrost" }, "no GPU driver" },
-	{ "Touch screen", { "/sys/bus/i2c/drivers/s6sy761" }, "no touch driver" },
-	{ "Wi-Fi", { "/sys/class/net/wlp1s0", "/sys/class/net/wlan0" }, "no Wi-Fi interface", "NetworkManager.service", 1 },
-	{ "Bluetooth", { "/sys/class/bluetooth/hci0" }, "no controller", "zrn-bluetooth.service", 2 },
-	{ "Mobile network", { "/dev/umts_ipc0", "/sys/module/zrn_modem" }, "no modem driver", "ztoscorenetworking-modem.service" },
-	{ "Battery", { "/sys/class/power_supply/max170xx_battery" }, "no fuel gauge" },
-	{ "Charger", { "/sys/class/power_supply/max77705-charger" }, "no charger driver", "zrn-charge.service" },
-	{ "Sound", { "/proc/asound/ZrnAbox", "/proc/asound/card0" }, "no sound card", "ztoscirrusaudio.service" },
-	{ "Sensors", { "/sys/module/zrn_bbd", "/run/ztoscsf-sensors/light" }, "no sensor hub", "ztoscsf-sensord.service" },
-	{ "Vibration", { "/sys/module/zrn_haptic" }, "no haptics driver", "zrn_haptic" },
-	{ "Notification light", { "/sys/module/zrn_led" }, "no LED driver", "zrn_led" },
-	{ "Flashlight", { "/sys/class/leds/white:torch" }, "no flash driver" },
+	{ "Display (1080\xc3\x97" "2408 IPS LCD)", { "/sys/class/drm/card0-DSI-1", "/sys/class/graphics/fb0" }, "no panel driver" },
+	{ "Display brightness", { "/sys/class/backlight/backlight/brightness" }, "no backlight device: dimmed in software" },
+	{ "Graphics (Mali-G52 2EEMC2)", { "/sys/class/devfreq/13040000.gpu", "/sys/bus/platform/drivers/panfrost" }, "no GPU driver" },
+	{ "Touch screen (Ilitek ILI7807S)", { "/dev/input/event2", "/sys/class/input/input2" }, "no touch driver" },
+	{ "Wi-Fi", { "/sys/class/net/wlan0" }, "no Wi-Fi interface", "NetworkManager.service", 1 },
+	{ "Bluetooth", { "/sys/class/bluetooth/hci0" }, "no controller", "bluetooth.service", 2 },
+	{ "Mobile network", { "/dev/wwan0" }, "no mainline modem driver" },
+	{ "Battery (MT6358 5200 mAh)", { "/sys/class/power_supply/mt6358-battery" }, "no fuel gauge" },
+	{ "Charger (RT9470D USB-C)", { "/sys/class/power_supply/rt9471-5-0053" }, "no charger driver" },
+	{ "Sound (MT6768 AFE)", { "/proc/asound/mt6768sound", "/proc/asound/card0" }, "no sound card" },
+	{ "Vibration (ERM)", { "/dev/input/event3", "/sys/class/input/input3" }, "no haptics driver" },
+	{ "Flashlight", { "/sys/class/leds/white:flash" }, "no flash driver" },
 	{ "Camera", { "/dev/video0" }, "not supported yet" },
-	{ "Fingerprint", { NULL }, "not supported: held by the secure world" },
-	{ "Processor idle states", { "/sys/devices/system/cpu/cpu0/cpuidle" }, "cores only wait for interrupts", "zrn-cpuidle.service" },
+	{ "Fingerprint", { NULL }, "not supported on mainline yet" },
+	{ "Processor idle states", { "/sys/devices/system/cpu/cpu0/cpuidle" }, "cores only wait for interrupts" },
 };
 
 static bool device_present(const struct device *d) {

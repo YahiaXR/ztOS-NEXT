@@ -766,7 +766,7 @@ static bool desk_touch_begin(struct zt_server *server, struct touch_point *p, do
 	p->ox = sx;
 	p->oy = sy;
 	p->fit = desk_fit(server, t, desk_colw(server, ws, c), &dx);
-	wlr_seat_touch_notify_down(server->seat, surface, time, p->id, sx, sy);
+	wlr_seat_touch_notify_down(server->seat, surface, time, (int32_t)(p - server->touches), sx, sy);
 	wlr_seat_touch_notify_frame(server->seat);
 	server->client_tap_ms = now_ms();
 	server->client_tap_y = y - area_y(server);

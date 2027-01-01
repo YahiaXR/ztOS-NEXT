@@ -99,6 +99,7 @@
 #include <wlr/render/dmabuf.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_text_input_v3.h>
@@ -112,6 +113,7 @@
 #include <wlr/util/log.h>
 #include <wlr/version.h>
 #include <xkbcommon/xkbcommon.h>
+#include "osk_suggest.h"
 
 /* the Makefile's, from VERSION and git */
 #ifndef ZTMETRO_VERSION
@@ -157,7 +159,7 @@ static bool demoloop_active(void) {
 static int nav_h = NAV_BAR_H;
 #define NAV_H		nav_h
 #define DEFAULT_KEY_HEIGHT 56
-#define KEY_GAP		3	/* between keys: the gap is the border */
+#define KEY_GAP		3	/* legacy fallback; WP 8.1 OSK uses osk_gap() */
 #define TERM_ROW_H	38	/* the Esc / Tab / Ctrl / arrows row for terminals */
 /* The action centre comes down over everything but the nav bar. */
 #define SHADE_HANDLE	16	/* the bar along the bottom */
@@ -210,10 +212,14 @@ static int nav_h = NAV_BAR_H;
 #define MENU_H		62
 #define MAX_TOUCH	10
 #define MAX_CARDS	8	/* apps in the switcher */
-#define VOLUME_H	58
-#define MEDIA_H		74	/* what is playing, and its buttons, under the volume */
-#define OUTPUT_H	44	/* where the sound goes: tap for what is under it */
-#define OUTPUT_ROW_H	44	/* another place to play, in the opened banner */
+#define VOLUME_H	54
+#define MEDIA_H		100	/* State B: transport buttons + 2-line metadata + bottom pad */
+#define OUTPUT_H	44	/* PR #40 BT output / earbud status row (shown when BT audio connected) */
+#define VOLUME_EXP_H	228	/* State C: dual sliders + SILENT MODE / SOUND SETTINGS footer */
+#define VOLUME_RING_MAX	10	/* WP 8.1 Ringer + Notifications scale: 00..10 */
+#define VOLUME_DISMISS_MS 3500	/* WP 8.1 auto-dismiss inactivity timeout */
+#define VOLUME_BT_DISMISS_MS 6000	/* linger slightly longer while earbud drawer is open */
+#define OUTPUT_ROW_H	44	/* another place to play, in the opened BT drawer */
 #define MAX_OUTPUTS	8
 #define BT_CARD_MS	4000	/* the banner for a device that has just connected */
 #define TOAST_H		58	/* a notification's banner, where the volume's goes */
@@ -243,15 +249,15 @@ static int nav_h = NAV_BAR_H;
 #define SW_SHUFFLE_MS	230	/* WP 8.1 shuffle 2+ slots to rightmost position */
 #define SW_ZOOM_MS	380	/* WP 8.1 tap-back-in zoom S-curve: ~380ms */
 #define SWITCH_MS	260
-#define MAX_KEYS	48
+#define MAX_KEYS	64
 #define MAX_ANIMS	96
 
 /* Motion, in milliseconds and degrees. Starting values, to be tuned by eye. */
 #define FOV_DEG		34	/* vertical field of view of the one projection */
 /* the press, as everywhere (ZMC_TILT_* in core/zrnmetrocore.h) */
 #define TILT_DEG	14	/* how far a pressed tile leans toward the finger */
-#define TORCH_PATH	"/sys/class/leds/white:torch/brightness"	/* leds/zrn-flash.ko */
-#define TORCH_LEVEL	9	/* of 15: the top of Samsung's torch table */
+#define TORCH_PATH	"/sys/class/leds/white:flash/brightness"	/* AW36515 rear LED2 */
+#define TORCH_LEVEL	107	/* full 150 mA torch cap */
 #define TILT_IN_MS	70
 #define TILT_OUT_MS	200	/* back up on Log(10) (Windows Phone's TiltUp) */
 #define MAGNET_RANGE	188.0	/* points: WP's 250 px threshold on its 480-px-wide screen */
@@ -315,12 +321,71 @@ static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define OSK_MS		200
 #define LAUNCH_WAIT_MS	30000	/* allow cold starts and D-Bus activation to map a window */
 
-#define FONT_LIGHT	"Segoe UI Light, Selawik Light, Open Sans Light, sans-serif"
-#define FONT_SEMILIGHT	"Segoe UI Semilight, Selawik Semilight, Open Sans, sans-serif"
-#define FONT_REGULAR	"Segoe UI, Selawik, Open Sans, Noto Sans, sans-serif"
-#define FONT_SEMIBOLD	"Segoe UI Semibold, Selawik Semibold, Open Sans Semibold, sans-serif"
+#define FONT_LIGHT	"Segoe UI Light, Selawik Light, Open Sans Light, Noto Sans Arabic, Noto Sans CJK JP, Noto Sans CJK SC, Noto Sans CJK TC, sans-serif"
+#define FONT_SEMILIGHT	"Segoe UI Semilight, Selawik Semilight, Open Sans, Noto Sans Arabic, Noto Sans CJK JP, Noto Sans CJK SC, Noto Sans CJK TC, sans-serif"
+#define FONT_REGULAR	"Segoe UI, Selawik, Open Sans, Noto Sans, Noto Sans Arabic, Noto Sans CJK JP, Noto Sans CJK SC, Noto Sans CJK TC, sans-serif"
+#define FONT_SEMIBOLD	"Segoe UI Semibold, Selawik Semibold, Open Sans Semibold, Noto Sans Arabic, Noto Sans CJK JP, Noto Sans CJK SC, Noto Sans CJK TC, sans-serif"
+#define FONT_OSK	"Segoe UI Semilight, Segoe UI, Noto Sans Arabic, Noto Color Emoji, Noto Sans CJK JP, sans-serif"
 
 enum tile_size { TILE_SMALL, TILE_MEDIUM, TILE_WIDE };
+
+/* Unified WP 8.1 live tile specializations */
+enum tile_kind {
+	TK_GENERIC = 0,		/* Iconic + Flip (notifications or ztos-live signals) */
+	TK_PEOPLE,		/* WP 8.1 3x3 (M) / 3x6 (W) photo grid with cell flips/slides */
+	TK_CLOCK,		/* WP 8.1 Clock / Alarms tile */
+	TK_ALARMS,		/* WP81_ALARMS_PATCH: 3-state WP 8.1 Alarms Live Tile */
+	TK_CALENDAR,		/* WP 8.1 Calendar tile (day glyph + event/date flip) */
+	TK_WEATHER,		/* WP 8.1 Weather tile (temp/icon + 3-day forecast back) */
+	TK_GALLERY,		/* WP 8.1 Gallery photo peek/drift tile */
+	TK_SPOTIFY,		/* 1:1 Nokia MixRadio collage/drift/overlay tile */
+	TK_DISCORD_COUNT,	/* Strict WP 8.1 count-only Iconic tile (no previews) */
+	TK_WHATSAPP,		/* WP 8.1 WhatsApp Iconic + Flip (M) / Wide Iconic (W) */
+	TK_DROIDLOOM,		/* WP 8.1 Droidloom ON/OFF status tile (no scrolling text) */
+};
+
+static bool g_droidloom_state_loaded = false;
+static bool g_droidloom_enabled = true;
+
+static bool droidloom_is_enabled(void) {
+	if (g_droidloom_state_loaded) {
+		return g_droidloom_enabled;
+	}
+	g_droidloom_state_loaded = true;
+	g_droidloom_enabled = true;
+	FILE *f = fopen("/var/lib/ztos/droidloom.state", "r");
+	if (f) {
+		char buf[32] = {0};
+		if (fgets(buf, sizeof(buf), f)) {
+			if (strncasecmp(buf, "off", 3) == 0 || buf[0] == '0') {
+				g_droidloom_enabled = false;
+			}
+		}
+		fclose(f);
+	}
+	return g_droidloom_enabled;
+}
+
+static bool droidloom_refresh_state(void) {
+	g_droidloom_state_loaded = false;
+	return droidloom_is_enabled();
+}
+
+#define PEOPLE_MAX_CELLS	18
+#define PEOPLE_MAX_PHOTOS	18
+#define PEOPLE_SHADES		6
+#define SPOTIFY_MAX_ART		12
+#define SPOTIFY_MAX_CELLS	8
+
+struct wp81_cell {
+	int front, back;	/* photo/art index, or negative shade index -(1..PEOPLE_SHADES) */
+	float flip;		/* 0 = front, 180 = back */
+	float slide;		/* 0..1 vertical slide push */
+	bool axis_y;		/* true = Y-axis 3D flip, false = X-axis 3D flip */
+	bool is_slide;		/* true = slide push, false = 3D flip */
+	bool pending_swap;	/* when true, flip/slide swaps front <- back */
+	uint32_t next_ms;
+};
 
 /* Something the shell drew, as a texture. */
 struct zt_layer {
@@ -329,6 +394,7 @@ struct zt_layer {
 	int tw, th;		/* pixels of the texture, padded */
 	int alloc_tw, alloc_th;	/* dimensions last allocated on the GPU */
 	double w, h;		/* points */
+	bool mip;		/* true if texture has GL mipmaps */
 };
 
 struct tile {
@@ -366,6 +432,16 @@ struct tile {
 	/* and the rest of what a signal can carry (see "tile signals" below) */
 	char live_value[32], live_badge[16], live_image[256];
 	int live_progress;	/* 0..100, -1: none */
+	/* extended ztos-live fields emitted by ztclock/ztcalendar/ztweather/etc. */
+	char live_style[24], live_anim[16], live_sub[64], live_icon[24], live_time[16];
+	char live_extra[3][64];
+	enum tile_kind kind;
+	/* live notification bridge (from server->notes[]) */
+	int notif_count;
+	int notif_distinct;
+	char notif_titles[6][48];
+	char notif_texts[6][200];
+	int notif_page;
 	bool sig_builtin;	/* the shell itself feeds this one (power), not a file or `signal` */
 	bool front_stale, back_stale;	/* changed while it was off the screen */
 	double back_x, back_y, back_w;	/* where the back's lines go: after a picture, after a value */
@@ -375,9 +451,26 @@ struct tile {
 	double sweep_w[3];		/* the whole line, points; 0: it fits */
 	uint32_t sweep_since;		/* when the back last came round */
 	int64_t live_mtime;	/* ns: an app may write twice in a second */
+	bool live_cache_tried;	/* disk cache checked on startup */
+	bool live_from_cache;	/* hydrated from ~/.cache/ztmetro/live/ */
 	struct zt_layer back_layer;
-	float flip;		/* degrees about its horizontal axis: 0 front, 180 back */
+	struct zt_layer label_layer;	/* overlay label / glyph for People & Spotify */
+	struct zt_layer media_layer;	/* animated track/artist bar for Spotify MixRadio */
+	struct zt_layer gallery_layer;	/* unclipped cover photo for Gallery Ken Burns */
+	char gallery_img_path[256];
+	char mr_track[96], mr_artist[80], mr_last_img[256];
+	int64_t mr_last_size, mr_last_mtime_ns;
+	bool mr_playing;
+	float mr_overlay;		/* 0 hidden, 1 shown */
+	uint32_t mr_change_ms;
+	float flip;		/* degrees about axis: 0 front, 180 back */
+	bool flip_axis_y;	/* false: X-axis 3D flip, true: Y-axis 3D flip */
+	float peek;		/* 0 front, 1 back (WP 8.1 vertical slide/peek push) */
+	bool use_peek;		/* true: active cycle uses vertical slide instead of flip */
 	uint32_t next_flip_ms;
+	uint32_t anim_seed;	/* deterministic per-tile stagger offset */
+	int clock_min;		/* last minute drawn on TK_CLOCK */
+	int cal_day;		/* last day drawn on TK_CALENDAR */
 };
 
 enum app_uninstall_kind { APP_REMOVE_NONE, APP_REMOVE_SDK, APP_REMOVE_ANDROID, APP_REMOVE_PACKAGE };
@@ -418,7 +511,7 @@ struct zt_toplevel {
     bool background_hidden;
 	bool introduced;	/* it has been in front before */
 	bool android_runtime;	/* resize Android layouts above the keyboard */
-	struct zt_toplevel *asker;	/* a file chooser: the app it was opened over, shown again after it */
+	bool droidloom_window;	/* shared droidloom-wayland client: never SIGTERM pid */
 	bool waydroid_ime;	/* Android IME visibility drives the host keyboard */
 	bool waydroid_boot;	/* temporary boot surface, never an app */
 	uint32_t commit_ms;	/* when it last committed a buffer */
@@ -435,7 +528,8 @@ struct zt_toplevel {
 	uint32_t size_serial;	/* the configure that turned it */
 	bool rot_pending;	/* turned and not yet drawn at the new size: shown fitted (app_draw_fit) */
 	uint32_t rot_sent_ms;	/* when that configure went */
-	struct wl_listener map, unmap, commit, destroy;
+	bool fullscreen;
+	struct wl_listener map, unmap, commit, destroy, request_fullscreen;
 };
 
 struct zt_popup {
@@ -456,6 +550,14 @@ struct zt_surface {
 	struct wl_listener commit, destroy;
 };
 
+enum {
+	VOL_TRANS_NONE = 0,
+	VOL_TRANS_EXPAND = 1,
+	VOL_TRANS_COLLAPSE = 2,
+	VOL_TRANS_BT_EXPAND = 3,
+	VOL_TRANS_BT_COLLAPSE = 4,
+};
+
 struct zt_anim {
 	bool active;
 	float *value;
@@ -466,6 +568,9 @@ struct zt_anim {
 	float overshoot;		/* >0: a back-ease-out, past the target then back */
 	float wplog;			/* >0: Windows Phone's Log(weight) interpolation */
 	bool sw_zoom_curve;		/* WP 8.1 Recents zoom-in S-curve: bezier(0.42, 0.0, 0.15, 1.0) */
+	bool cubic_out;			/* WP 8.1 volume overlay: 1 - (1 - t)^3 ease-out cubic */
+	bool quart_out;			/* WP 8.1 volume expand/collapse: 1 - (1 - t)^4 */
+	bool wp_open_spring;		/* WP 8.1 volume initial open: fast drop + ~8% settle bounce */
 	bool queued;			/* set off after another on the same value: starts from where that left it */
 };
 
@@ -538,8 +643,11 @@ enum touch_role {
 	ROLE_NAV,	/* on the nav bar */
 	ROLE_LOCK,	/* on the lock screen */
 	ROLE_POWEROFF,	/* dragging the WP 8.1 slide-to-power-off curtain */
+	ROLE_ALARM,	/* interacting with the WP 8.1 alarm ringing overlay */
+	ROLE_VOLUME,	/* WP 8.1 volume slider / transport controls / swipe expand */
 	ROLE_SWITCH,	/* among the app switcher's cards */
 	ROLE_KEY,	/* on the keyboard */
+	ROLE_SUGGEST,	/* on the suggestion strip (tap or horizontal scroll) */
 	ROLE_CURSOR,	/* holding the keyboard cursor dot */
 	ROLE_SHADE,	/* dragging or interacting with the status bar shade / Action Center */
 	ROLE_MENU,	/* while the app list's menu is open */
@@ -588,9 +696,12 @@ enum key_action {
 	ACT_SHIFT, ACT_PAGE, ACT_CTRL, ACT_ALT, ACT_EMOJI,
 };
 
+enum osk_lang { OSK_LANG_EN = 0, OSK_LANG_AR = 1 };
+
 struct osk_key {
 	const char *label;	/* what is drawn; NULL: draw the icon instead */
 	const char *icon;
+	const char *utf8;	/* explicit UTF-8 string to commit (Arabic, ligature, punct); NULL: keycode */
 	uint32_t keycode;	/* evdev code */
 	bool shift;		/* needs shift on a US layout */
 	enum key_action action;
@@ -678,9 +789,9 @@ struct zt_server {
 	GLuint rot_tex;		/* the old picture of the area between the bars (allocated once) */
 	int rot_tw, rot_th;	/* its pixels */
 	bool rot_tex_failed;	/* no texture or no copy here: every turn is instant */
-	struct zt_toplevel *rot_wait;	/* ROT_FREEZE: the app in front, being laid out anew */
 	GLuint sw_snap_tex;	/* cached Start frame for fast switcher open/close fades */
-	int sw_tw, sw_th, sw_orient;
+	int sw_tw, sw_th;
+	int sw_orient;
 	bool sw_snap_ok;
 	bool sw_snap_attempted;
 	bool sw_snap_failed;
@@ -693,6 +804,7 @@ struct zt_server {
 	bool last_frame_start_clean;	/* true iff output->last_submitted is Start at rest with no turn/flip */
 	int last_frame_start_w, last_frame_start_h;
 	int last_frame_start_orient;
+	struct zt_toplevel *rot_wait;	/* ROT_FREEZE: the app in front, being laid out anew */
 	struct wl_event_source *rot_timer;	/* ROT_FREEZE: how long it is waited for */
 	struct wl_event_source *rot_recheck;	/* a turn held back: looked at again (rot_waiting) */
 	struct wl_event_source *rot_prep_timer;	/* the landscape photo and rot_tex, made while idle */
@@ -922,6 +1034,34 @@ struct zt_server {
 	int live_fd;
 	struct wl_event_source *live_source;
 	bool live_started;
+	/* WP 8.1 People photo grid bank (~/.local/share/ztmetro/contact-photos) */
+	int people_fd;
+	struct wl_event_source *people_source;
+	bool people_loaded;
+	int people_n;
+	struct zt_layer people_photo[PEOPLE_MAX_PHOTOS];
+	GLuint people_shade_tex[PEOPLE_SHADES];
+	uint32_t people_shade_accent;
+	bool people_shade_wall;
+	struct wp81_cell people_cells[PEOPLE_MAX_CELLS];
+	uint32_t people_next_burst_ms;
+	/* WP 8.1 Spotify / Nokia MixRadio album art cache (~/.cache/ztmetro/spotify-art) */
+	bool spotify_loaded;
+	int spotify_n;
+	struct zt_layer spotify_art[SPOTIFY_MAX_ART];
+	uint64_t spotify_art_hash[SPOTIFY_MAX_ART];
+	uint64_t spotify_art_lru[SPOTIFY_MAX_ART];
+	uint64_t spotify_art_tick;
+	char spotify_art_path[SPOTIFY_MAX_ART][256];
+	int64_t spotify_art_size[SPOTIFY_MAX_ART];
+	int64_t spotify_art_mtime_ns[SPOTIFY_MAX_ART];
+	uint64_t spotify_saved_hash;
+	int spotify_art_pipe_rd, spotify_art_pipe_wr;
+	struct wl_event_source *spotify_art_src;
+	struct wp81_cell mr_cells[SPOTIFY_MAX_CELLS];
+	uint32_t mr_next_swap_ms;
+	GLuint vignette_tex;	/* subtle bottom gradient vignette for MixRadio / Gallery */
+	uint32_t last_live_flip_ms;
 	uint32_t power_ms;		/* when the battery was last read for the tile */
 	double power_amps;		/* its current, smoothed */
 	int power_sign;			/* 1 charging, -1 discharging, 0 neither */
@@ -929,6 +1069,7 @@ struct zt_server {
 	char power_text[16];		/* "+4.1W", for DotMatrix's charging widget */
 	unsigned long long net_bytes;
 	bool net_active, charging;
+	uint32_t last_charging_sound_ms;
 	float st_plug;			/* the plug in the battery while it charges: it comes and goes */
 	/* ...as a small picture of its own laid over the status bar, so that its
 	 * coming and going costs a quad and not the whole row drawn again */
@@ -963,6 +1104,8 @@ struct zt_server {
 		bool expanded;		/* tapped in the action centre: all of its text */
 	} notes[MAX_NOTES];
 	int n_notes;
+	bool notifs_loaded;
+	bool notifs_disk_dirty;
 	/* The action centre's list scrolls. Each notification (with its app's
 	 * name above the first of an app) is a texture of its own, by its place
 	 * in the list, moved by the GPU: scrolling draws nothing with cairo. */
@@ -1014,24 +1157,80 @@ struct zt_server {
 	float pc_shake;			/* the boxes' shake on a wrong PIN, 1 to 0 */
 	struct zt_layer pc_layer, pc_box_layer;
 	int demo_saved_timeout;
-	/* the volume keys' banner */
-	int volume;			/* 0..30, as the phone counts it */
-	float volume_y;			/* 0 shown, minus its height out of sight */
-	/* what is playing, as ztnotifyd reports it: carried by the volume banner */
+	/* WP 8.1 volume slider & media controls overlay */
+	int volume;			/* 0..30 (Media + Apps) */
+	int media_prev;			/* last non-zero Media + Apps level for quick unmute */
+	int ring_prev_10;		/* last non-zero Ringer + Notifications (0..10) for unmute */
+	bool volume_vibe_silent;	/* cached from ~/.config/ztmetro/ring-vibration */
+	float volume_y;			/* 0 shown, minus current visible height out of sight */
+	float volume_reveal_h;		/* animated visible height anchored at y = 0 (State A/B <-> C) */
+	int volume_trans_mode;		/* 0 none, 1 expand, 2 collapse, 3 bt_expand, 4 bt_collapse */
+	int volume_base_trans_mode;	/* EXPAND/COLLAPSE mode backing settled base sub-layers */
+	bool volume_trans_settled;	/* keep GPU sub-layers at p=1 instead of re-baking volume_layer */
+	bool volume_base_from_subs;	/* base 0..base_h comes from sub-layers during BT transitions */
+	float volume_trans_p;		/* eased 0..1 progress for WP 8.1 choreography */
+	float volume_trans_from_h;
+	float volume_trans_to_h;
+	float volume_trans_from_base_h;
+	float volume_trans_to_base_h;
+	bool volume_trans_was_media_hdr;
+	bool volume_trans_is_media_hdr;
+	bool volume_dragging_ring;
+	bool volume_dragging_media;
+	float volume_drag_ring_frac;	/* continuous 0..1 finger position while dragging */
+	float volume_drag_media_frac;
+	int volume_btn_pressed;		/* -1 none, 0 prev, 1 play/pause, 2 next */
+	int volume_touch_mode;		/* 0 none, 1 bar/swipe, 2 ring slider, 3 media slider, 4 btn */
+	uint32_t volume_wpctl_ms;	/* throttle wpctl during slider drags */
+	bool volume_wpctl_pending;
+	struct wl_event_source *volume_wpctl_timer;
+	/* what is playing, as ztnotifyd + MPRIS probe report it */
 	bool media;			/* there is a player */
 	bool media_playing;
-	char media_title[100], media_artist[80];
+	bool media_can_prev;
+	bool media_can_play;
+	bool media_can_next;
+	bool media_is_stream;
+	char media_title[100], media_artist[80], media_player[64];
+	int mpris_fd;
+	struct wl_event_source *mpris_watch;
+	char mpris_buf[512];
+	size_t mpris_len;
 	struct zt_layer volume_layer;
+	/* Pre-baked static GPU sub-layers for zero-upload 60 FPS WP 8.1 transitions */
+	struct zt_layer vol_bg_layer;
+	struct zt_layer vol_hdr_ring;
+	struct zt_layer vol_hdr_media;
+	struct zt_layer vol_chev;
+	struct zt_layer vol_sliders_body;
+	struct zt_layer vol_footer;
+	struct zt_layer vol_media_ctrl;
+	struct zt_layer vol_bt_row;
+	struct zt_layer vol_bt_body;
+	double vol_bt_body_h;
+	uint64_t vol_hdr_ring_key;
+	uint64_t vol_hdr_media_key;
+	uint64_t vol_sliders_key;
+	uint64_t vol_footer_key;
+	uint64_t vol_media_ctrl_key;
+	uint64_t vol_bt_row_key;
+	uint64_t vol_bt_body_key;
+	uint64_t vol_chev_key;
+	long volume_outputs_mtime_sec;
+	long volume_outputs_mtime_nsec;
+	off_t volume_outputs_size;
 	struct wl_event_source *volume_timer;
-	/* its output row tapped: the charge, the noise control and the other
-	 * outputs under it, until a touch elsewhere. What was drawn, for the
-	 * finger: from the top of the banner, -1 what is not there. */
+	/* State C expanded flag (dual-channel sliders + real-device footer) */
 	bool volume_open;
-	double volume_ext;		/* how much the opened part adds */
+	/* PR #40 Bluetooth earbud status & output routing drawer */
+	bool volume_bt_open;
+	bool volume_bt_has_row;
+	double volume_bt_row_y;		/* y of output/earbud row inside volume buffer, -1 if hidden */
+	double volume_ext;		/* extra height below State A/B/C for BT row (+ drawer) */
 	double volume_noise_y, volume_outs_y;
-	double volume_noise_x[4];	/* where each of the three starts, and the end */
+	double volume_noise_x[4];
 	int volume_n_outs;
-	char volume_outs[MAX_OUTPUTS][160];	/* the sinks' names */
+	char volume_outs[MAX_OUTPUTS][160];
 	/* a Bluetooth device has connected: its name and levels, for a moment */
 	struct zt_layer bt_card_layer;
 	float bt_card_y;		/* 0 shown, minus its height out of sight */
@@ -1057,6 +1256,27 @@ struct zt_server {
 	double dialog_btn_y, dialog_btn_h;
 	bool dialog_stacked;
 	struct zt_layer dialog_layer;
+	/* WP 8.1 Alarms integration */
+	bool alarm_soon;
+	bool alarm_open;
+	bool alarm_picker_open;
+	bool alarm_picker_closing_dark;
+	bool alarm_drawn_dark;
+	float alarm_y;
+	float alarm_picker_t;
+	float alarm_drawn_t;
+	float alarm_press_rx;
+	double alarm_h;
+	uint32_t alarm_id;
+	uint32_t alarm_press_ms;
+	uint32_t alarm_action_ms;
+	int alarm_snooze_min;
+	int alarm_press;
+	int alarm_drawn_press;
+	int alarm_pending_act;
+	char alarm_time[32];
+	char alarm_name[64];
+	struct zt_layer alarm_layer;
 	/* colour temperature: every pixel multiplied by this */
 	int tone_k;			/* Kelvin; 6500 is no change */
 	GLuint tone_tex;
@@ -1162,6 +1382,9 @@ struct zt_server {
 	struct zt_layer poweroff_layer, poweroff_goodbye_layer;
 	struct wl_event_source *power_shutdown_timer, *poweroff_cancel_timer, *poweroff_exec_timer,
 		*power_hard_timer, *poweroff_bounce_timer;
+	bool volup_down, volup_combo, screenshot_pending;
+	float screenshot_flash;
+	int status_margin;
 	int uevent_fd;
 	struct wl_event_source *uevent_source;
 	float osk_slide;		/* 0 hidden, 1 up */
@@ -1287,9 +1510,11 @@ struct zt_server {
 	struct wlr_xdg_shell *xdg_shell;
 	struct wlr_xdg_decoration_manager_v1 *deco_mgr;
 	struct wlr_text_input_manager_v3 *text_input_mgr;
+	struct wl_global *denial_insets_global;
 	struct wl_list toplevels;
 	struct wl_list decorations;
 	struct wl_list text_inputs;
+	struct wl_list kb_insets;
 	struct zt_toplevel *shown;	/* NULL while Start is in front */
 
 	struct wlr_seat *seat;
@@ -1308,9 +1533,12 @@ struct zt_server {
 	bool osk_terminal;		/* extra row for terminals */
 	bool osk_symbols;
 	bool osk_emoji;
+	int osk_lang;			/* OSK_LANG_EN / OSK_LANG_AR */
+	bool osk_caps_lock;		/* double-tap Shift caps lock */
+	uint32_t osk_last_shift_ms;	/* Shift double-tap detection */
 	int key_height;
 	bool key_sound;
-	char key_prefix[32];
+	char key_prefix[128];		/* UTF-8 word prefix (EN/AR) for WORKER 3 */
 	int ring_volume;
 	bool volume_is_media;
 	bool audio_active, audio_known;
@@ -1320,6 +1548,33 @@ struct zt_server {
 	int n_keys;
 	int osk_pressed;		/* -1: none */
 	struct wl_event_source *key_repeat_timer;	/* backspace held: delete on and on */
+	struct wl_event_source *osk_hold_timer;		/* 400ms hold: space EN/AR & long-press alts */
+	int osk_hold_index;		/* key index held when osk_hold_timer started */
+	bool osk_space_switched;	/* suppress space commit after hold-spacebar lang swap */
+	bool osk_alts_open;		/* long-press alternate character popup active */
+	const char *const *osk_alts;
+	int osk_alts_count;
+	int osk_alts_sel;
+	double osk_alts_x, osk_alts_y, osk_alts_cell_w, osk_alts_cell_h;
+	/* Offline EN/AR suggestion bar (WP 8.1 flat scrollable strip) */
+	struct osk_suggest_engine *suggest_eng;
+	char prev_word[OSK_SUGGEST_WORD_SZ];
+	char osk_suggest[OSK_SUGGEST_MAX][OSK_SUGGEST_WORD_SZ];
+	int osk_suggest_count;		/* 0..OSK_SUGGEST_MAX */
+	int osk_suggest_pressed;	/* -1: none */
+	double osk_suggest_scroll;	/* horizontal scroll offset (>=0) */
+	double osk_suggest_content_w;	/* total laid-out strip content width */
+	double osk_suggest_x0[OSK_SUGGEST_MAX];
+	double osk_suggest_x1[OSK_SUGGEST_MAX];
+	double osk_suggest_down_x;
+	double osk_suggest_scroll0;
+	bool osk_suggest_dragging;
+	int osk_delete_mode;		/* 0: KEY_BACKSPACE x n_chars; 1: delete_surrounding_text */
+	/* Dynamic vkbd Unicode slot table (for raw wl_keyboard fallback clients) */
+	uint32_t vkbd_slot_key[64];
+	uint32_t vkbd_slot_cp[64];
+	int vkbd_slot_count;
+	int vkbd_dyn_next;
 	int repeat_index;		/* the key repeating, -1: none */
 	bool repeated;			/* it fired while held: the lift adds no more */
 	bool osk_trackpad;
@@ -1625,6 +1880,9 @@ static bool app_turns(struct zt_toplevel *toplevel) {
 	if (toplevel->android_runtime || (id && (!strncmp(id, "waydroid.", 9) || !strcmp(id, "Waydroid")))) {
 		return false;	/* Waydroid and ATL: upright (their landscape is stage 7) */
 	}
+	if (toplevel->fullscreen) {
+		return true;
+	}
 	for (size_t i = 0; id && i < sizeof(ROTATE_APPS) / sizeof(ROTATE_APPS[0]); i++) {
 		if (!strcmp(id, ROTATE_APPS[i].app_id)) {
 			return ROTATE_APPS[i].turns;
@@ -1649,17 +1907,27 @@ static __attribute__((unused)) int view_ph(struct zt_server *server) {
 	struct wlr_output *o = server->output->wlr_output;
 	return server->orient % 180 ? OUT_W(o) : OUT_H(o);
 }
+static bool fs_immersive(struct zt_server *server) {
+	return server->shown && server->shown->mapped && server->shown->fullscreen &&
+	       !server->locked && !server->switcher && server->switch_t < 0.001f &&
+	       !server->osk_visible;
+}
+
 /* where the bars are, in the view */
 static int inset_top(struct zt_server *server) {
+	if (fs_immersive(server)) return 0;
 	return server->orient == 0 ? STATUS_H : 0;
 }
 static int inset_bottom(struct zt_server *server) {
+	if (fs_immersive(server)) return 0;
 	return server->orient == 0 ? NAV_H : 0;
 }
 static int inset_left(struct zt_server *server) {
+	if (fs_immersive(server)) return 0;
 	return server->orient == 90 ? STATUS_H : server->orient == 270 ? NAV_H : 0;
 }
 static __attribute__((unused)) int inset_right(struct zt_server *server) {
+	if (fs_immersive(server)) return 0;
 	return server->orient == 90 ? NAV_H : server->orient == 270 ? STATUS_H : 0;
 }
 /* the area between the bars, in the view: the apps' room */
@@ -2186,6 +2454,24 @@ static bool anims_step(struct zt_server *server, uint32_t now) {
 			if (a->rev_ease) e = 1.0f - (1.0f - powf(2.0f, -10.0f * (1.0f - t))) / (1.0f - 1.0f / 1024.0f);
 			if (a->wplog > 0.0f) e = wp_log(t, a->wplog);
 			if (a->sw_zoom_curve) e = sw_zoom_bezier(t);
+			if (a->cubic_out) {
+				float u = 1.0f - t;
+				e = 1.0f - u * u * u;
+			}
+			if (a->quart_out) {
+				float u = 1.0f - t;
+				float u2 = u * u;
+				e = 1.0f - u2 * u2;
+			}
+			if (a->wp_open_spring) {
+				/* Measured from WP 8.1 VM capture (open_0): peaks ~+8.4% at ~60ms, settles by ~240ms */
+				const float zeta = 0.62f;
+				const float wn = 60.0f;
+				const float rt = sqrtf(1.0f - zeta * zeta);
+				const float wd = wn * rt;
+				float ts = t * ((float)a->duration / 1000.0f);
+				e = 1.0f - expf(-zeta * wn * ts) * (cosf(wd * ts) + (zeta / rt) * sinf(wd * ts));
+			}
 		}
 		*a->value = a->from + (a->to - a->from) * e;
 		running = true;
@@ -2436,7 +2722,7 @@ static GLuint gl_program(const char *fragment_head, const char *sampler) {
 		"#else\n"
 		"#define HP mediump\n"
 		"#endif\n"
-		"varying vec2 uv;\n"
+		"varying HP vec2 uv;\n"
 		"uniform %s tex;\n"
 		"uniform float alpha;\n"
 		"uniform float swap_rb;\n"
@@ -2520,7 +2806,7 @@ static GLuint gl_program_batch(void) {
 		"#else\n"
 		"#define HP mediump\n"
 		"#endif\n"
-		"varying vec2 uv;\n"
+		"varying HP vec2 uv;\n"
 		"varying vec4 k4;\n"
 		"varying vec2 px;\n"
 		"uniform sampler2D t0, t1, t2, t3, t4, t5, t6, t7;\n"
@@ -3059,7 +3345,11 @@ static void quad_emit(struct zt_server *server, const struct quad_rec *r) {
 	glBindBuffer(GL_ARRAY_BUFFER, corners_vbo);
 	glEnableVertexAttribArray(0);
 	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+	bool solid = r->opaque && r->alpha >= 0.999f && r->ramp[0] >= 0.999f && r->ramp[1] == 0.0f &&
+		r->key[3] < 0.5f && r->reveal >= 0.999f && r->grow[0] == 0.0f && r->grow[1] == 0.0f;
+	if (solid) glDisable(GL_BLEND);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	if (solid) glEnable(GL_BLEND);
 	glDisableVertexAttribArray(0);
 	glBindBuffer(GL_ARRAY_BUFFER, 0);
 	glBindTexture(r->target, 0);
@@ -3381,7 +3671,12 @@ __attribute__((noinline)) static void zt_buffer_show(struct zt_server *server, s
 		frame_uploads++;
 		if (layer != &server->status_layer && layer != &server->nav_layer &&
 				layer != &server->peek_layer && layer != &server->plug_layer &&
-				layer != &server->shade_layer && layer != &server->status_clock2) {
+				layer != &server->shade_layer && layer != &server->status_clock2 &&
+				layer != &server->volume_layer && layer != &server->vol_bg_layer &&
+				layer != &server->vol_hdr_ring && layer != &server->vol_hdr_media &&
+				layer != &server->vol_chev && layer != &server->vol_sliders_body &&
+				layer != &server->vol_footer && layer != &server->vol_media_ctrl &&
+				layer != &server->vol_bt_row && layer != &server->vol_bt_body) {
 			layer_gen++;	/* (the bars' own rows are drawn over the frost, not under it) */
 		}
 		frame_upload_bytes += (double)layer->tw * layer->th * 4;
@@ -3417,6 +3712,40 @@ static void layer_draw(struct zt_server *server, struct zt_layer *layer, float x
 	mat_scale(m, layer->w, layer->h);
 	quad(server, GL_TEXTURE_2D, layer->tex, m, alpha, true, false,
 		(float)layer->pw / layer->tw, (float)layer->ph / layer->th);
+}
+
+static void layer_draw_crop_top(struct zt_server *server, struct zt_layer *layer,
+		float x, float y, float vis_h, float alpha, bool opaque) {
+	if (vis_h <= 0.5f || layer->h <= 0.5f) return;
+	if (vis_h > layer->h) vis_h = layer->h;
+	float m[16];
+	mat_identity(m);
+	mat_translate(m, x, y);
+	mat_scale(m, layer->w, vis_h);
+	float v_frac = vis_h / layer->h;
+	quad(server, GL_TEXTURE_2D, layer->tex, m, alpha, true, opaque && alpha >= 0.997f,
+		(float)layer->pw / layer->tw,
+		((float)layer->ph / layer->th) * v_frac);
+}
+
+static void layer_draw_clip_y(struct zt_server *server, struct zt_layer *layer,
+		float x, float y, float clip_top, float clip_bot, float alpha, bool opaque) {
+	if (alpha <= 0.003f || !layer->tex || layer->h <= 0.5f || layer->w <= 0.5f) return;
+	float y0 = y > clip_top ? y : clip_top;
+	float y1 = (y + layer->h) < clip_bot ? (y + layer->h) : clip_bot;
+	if (y1 <= y0 + 0.5f) return;
+	float u_max = (float)layer->pw / layer->tw;
+	float v_full = (float)layer->ph / layer->th;
+	float v0 = ((y0 - y) / layer->h) * v_full;
+	float v1 = ((y1 - y) / layer->h) * v_full;
+	float old_v_off = server->uv_off[1];
+	server->uv_off[1] = v0;
+	float m[16];
+	mat_identity(m);
+	mat_translate(m, x, y0);
+	mat_scale(m, layer->w, y1 - y0);
+	quad(server, GL_TEXTURE_2D, layer->tex, m, alpha, true, opaque && alpha >= 0.997f, u_max, v1 - v0);
+	server->uv_off[1] = old_v_off;
 }
 
 static void layer_draw_scaled(struct zt_server *server, struct zt_layer *layer,
@@ -3612,6 +3941,7 @@ static void draw_text(cairo_t *cr, const char *text, const char *font, double si
 	/* sizes are in points of our own coordinate space, not typographic ones */
 	pango_font_description_set_absolute_size(desc, size * PANGO_SCALE);
 	pango_layout_set_font_description(layout, desc);
+	pango_layout_set_auto_dir(layout, TRUE);
 	pango_layout_set_text(layout, text, -1);
 	if (box_w > 0) {
 		pango_layout_set_width(layout, (int)(box_w * PANGO_SCALE));
@@ -3830,43 +4160,62 @@ static void draw_icon_vector(cairo_t *cr, const char *name, double cx, double cy
 		cairo_line_to(cr, -u * 0.74, u * 0.74);
 		cairo_stroke(cr);
 	} else if (strcmp(name, "shift") == 0) {
+		cairo_set_line_width(cr, 1.8);
+		cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
 		shift_arrow_path(cr, u);
 		cairo_stroke(cr);
 	} else if (strcmp(name, "shift-on") == 0) {
 		shift_arrow_path(cr, u);
 		cairo_fill(cr);
+	} else if (strcmp(name, "shift-caps") == 0) {
+		cairo_save(cr);
+		cairo_translate(cr, 0, -u * 0.14);
+		cairo_scale(cr, 0.92, 0.88);
+		shift_arrow_path(cr, u);
+		cairo_fill(cr);
+		cairo_restore(cr);
+		cairo_rectangle(cr, -u * 0.36, u * 0.62, u * 0.72, u * 0.22);
+		cairo_fill(cr);
 	} else if (strcmp(name, "backspace") == 0) {
-		cairo_move_to(cr, -u * 0.9, 0);
-		cairo_line_to(cr, -u * 0.35, -u * 0.55);
-		cairo_line_to(cr, u * 0.9, -u * 0.55);
-		cairo_line_to(cr, u * 0.9, u * 0.55);
-		cairo_line_to(cr, -u * 0.35, u * 0.55);
+		cairo_set_line_width(cr, 1.7);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+		cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+		cairo_move_to(cr, -u * 0.95, 0);
+		cairo_line_to(cr, -u * 0.35, -u * 0.56);
+		cairo_line_to(cr, u * 0.92, -u * 0.56);
+		cairo_line_to(cr, u * 0.92, u * 0.56);
+		cairo_line_to(cr, -u * 0.35, u * 0.56);
 		cairo_close_path(cr);
 		cairo_stroke(cr);
-		cairo_move_to(cr, 0, -u * 0.25);
-		cairo_line_to(cr, u * 0.5, u * 0.25);
-		cairo_move_to(cr, u * 0.5, -u * 0.25);
-		cairo_line_to(cr, 0, u * 0.25);
+		cairo_move_to(cr, -u * 0.02, -u * 0.24);
+		cairo_line_to(cr, u * 0.46, u * 0.24);
+		cairo_move_to(cr, u * 0.46, -u * 0.24);
+		cairo_line_to(cr, -u * 0.02, u * 0.24);
 		cairo_stroke(cr);
 	} else if (strcmp(name, "enter") == 0) {
-		cairo_move_to(cr, u * 0.7, -u * 0.6);
-		cairo_line_to(cr, u * 0.7, u * 0.2);
-		cairo_line_to(cr, -u * 0.7, u * 0.2);
-		cairo_move_to(cr, -u * 0.25, -u * 0.25);
-		cairo_line_to(cr, -u * 0.7, u * 0.2);
-		cairo_line_to(cr, -u * 0.25, u * 0.65);
+		cairo_set_line_width(cr, 1.9);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+		cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+		cairo_move_to(cr, u * 0.72, -u * 0.58);
+		cairo_line_to(cr, u * 0.72, u * 0.22);
+		cairo_line_to(cr, -u * 0.66, u * 0.22);
+		cairo_stroke(cr);
+		cairo_move_to(cr, -u * 0.22, -u * 0.22);
+		cairo_line_to(cr, -u * 0.68, u * 0.22);
+		cairo_line_to(cr, -u * 0.22, u * 0.66);
 		cairo_stroke(cr);
 	} else if (strcmp(name, "smiley") == 0 || strcmp(name, "emoji") == 0) {
-		/* Windows Phone 8.1 keyboard smiley icon */
+		/* Windows Phone 8.1 keyboard outlined circular smiley icon */
+		cairo_set_line_width(cr, 1.7);
 		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
 		cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-		cairo_arc(cr, 0, 0, u * 0.78, 0, 2 * M_PI);
+		cairo_arc(cr, 0, 0, u * 0.80, 0, 2 * M_PI);
 		cairo_stroke(cr);
-		cairo_arc(cr, -u * 0.28, -u * 0.20, u * 0.10, 0, 2 * M_PI);
+		cairo_arc(cr, -u * 0.27, -u * 0.18, u * 0.11, 0, 2 * M_PI);
 		cairo_fill(cr);
-		cairo_arc(cr, u * 0.28, -u * 0.20, u * 0.10, 0, 2 * M_PI);
+		cairo_arc(cr, u * 0.27, -u * 0.18, u * 0.11, 0, 2 * M_PI);
 		cairo_fill(cr);
-		cairo_arc(cr, 0, -u * 0.04, u * 0.48, M_PI * 0.20, M_PI * 0.80);
+		cairo_arc(cr, 0, -u * 0.04, u * 0.46, M_PI * 0.18, M_PI * 0.82);
 		cairo_stroke(cr);
 	} else if (strncmp(name, "arrow-", 6) == 0) {
 		double turn = name[6] == 'l' ? 0 : name[6] == 'u' ? M_PI / 2 :
@@ -4223,10 +4572,9 @@ enum hap_group { HG_SYSTEM, HG_NAV, HG_TILES, HG_SLIDE, HG_APPS, HG_KEYS, HG_GRO
 /* Levels lowered by 30 % (2026-10-18): everything felt a little too strong
  * at the user's own settings. */
 static const struct { int ms; double level; } HAPS[HAP_KINDS] = {
-	{ 14, 0.385 }, { 18, 0.525 }, { 24, 0.63 }, { 38, 0.7 },
-	/* a key of the keyboard: the shortest thing the motor can be felt to
-	 * do, and light, so that typing fast is a row of precise ticks */
-	{ 7, 0.28 },
+	{ 18, 0.85 }, { 24, 0.90 }, { 38, 0.95 }, { 55, 1.00 },
+	/* a key of the keyboard: razor-crisp short pulse for X662 regulator-haptic ERM (1.8-3.3V) */
+	{ 16, 0.85 },
 };
 
 /* wlroots knows nothing about vibration: find a force-feedback input device
@@ -4928,6 +5276,7 @@ static void load_config(struct zt_server *server) {
 		server->haptic_level[i] = 100;
 	}
 	server->scale = 0.0f;	/* automatic: from the panel's width (server_new_output) */
+	server->status_margin = 14;
 	server->size_step = 1.0f;
 	server->panel_turn_cfg = -1;
 	server->units = server->units_cfg = 6;		/* three medium tiles across */
@@ -5021,6 +5370,9 @@ static void load_config(struct zt_server *server) {
 			quick_parse(server, value);
 		} else if (strcmp(key, "scale") == 0) {
 			server->scale = strcmp(value, "auto") == 0 ? 0.0f : strtof(value, NULL);
+		} else if (strcmp(key, "status_margin") == 0) {
+			int m = atoi(value);
+			server->status_margin = m < 0 ? 0 : m > 64 ? 64 : m;
 		} else if (strcmp(key, "mode") == 0) {
 			/* `mode = tablet` (a device layer's, on a tablet port): apps not
 			 * ztOS's own are given more room and drawn smaller, as on a
@@ -5153,6 +5505,8 @@ static void rot_tell_sensor(struct zt_server *server) {
 	wlr_log(WLR_INFO, "rotation: sensor detection %s", want ? "on" : "off");
 }
 
+static enum tile_kind tile_classify(const struct tile *t);
+
 static void add_tile(struct zt_server *server, enum tile_size size, const char *color,
 		const char *label, const char *icon, const char *command) {
 	if (server->n_tiles == MAX_TILES) {
@@ -5167,6 +5521,12 @@ static void add_tile(struct zt_server *server, enum tile_size size, const char *
 	snprintf(t->icon, sizeof(t->icon), "%s", icon);
 	snprintf(t->command, sizeof(t->command), "%s", command);
 	t->press = 1.0f;
+	t->live_progress = -1;
+	t->clock_min = -1;
+	t->cal_day = -1;
+	t->kind = tile_classify(t);
+	t->anim_seed = (uint32_t)(server->n_tiles * 2654435761U);
+	t->next_flip_ms = now_ms() + 1800 + (t->anim_seed % 5000);
 }
 
 static bool in_path(const char *command) {
@@ -5280,7 +5640,7 @@ static void load_builtin_tiles(struct zt_server *server) {
 		{ TILE_SMALL,  "crimson", "btop", "chart", "foot btop" },
 		{ TILE_SMALL,  "accent", "Editor", "pencil", "kwrite" },
 		{ TILE_MEDIUM, "cyan", "Konsole", "terminal", "konsole" },
-		{ TILE_MEDIUM, "teal", "Angelfish", "globe", "angelfish" },
+		{ TILE_MEDIUM, "teal", "Helium", "globe", "helium-mobile" },
 		{ TILE_MEDIUM, "steel", "Files", "folder", "index" },
 	};
 	for (size_t i = 0; i < sizeof(builtin) / sizeof(builtin[0]); i++) {
@@ -5680,9 +6040,81 @@ static void draw_glyph(struct zt_server *server, cairo_t *cr, const char *icon,
 #define WALL_MARGIN	0.2	/* of a screen, above it: what tiles leaving the top show */
 #define WALL_TINT	0.15	/* black over a tile's window onto the photo, for its label */
 
-/* A photo scaled to cover pw x ph pixels and cropped about its middle, as a
- * cairo image (premultiplied ARGB). NULL if it cannot be read. */
-static cairo_surface_t *image_cover(const char *path, int pw, int ph) {
+static double lanczos3_weight(double x) {
+	if (x < 0.0) x = -x;
+	if (x < 1e-8) return 1.0;
+	if (x >= 3.0) return 0.0;
+	double px = 3.14159265358979323846 * x;
+	double px3 = px / 3.0;
+	return (sin(px) / px) * (sin(px3) / px3);
+}
+
+/* Precompute 1D separable Lanczos-3 taps mapped directly into the cropped span
+ * [crop_off, crop_off + dst_n) so discarded cover-crop margins are never filtered. */
+struct l3_taps {
+	int start, count;
+	int i0, i1;		/* nearest two samples for anti-ringing clamp */
+	float *w;
+};
+
+static struct l3_taps *l3_build_taps(int src_n, int dst_n, double crop_off, double k) {
+	double inv_k = 1.0 / k;
+	double fscale = k < 1.0 ? k : 1.0;
+	double support = 3.0 / fscale;
+	int max_taps = (int)ceil(support * 2.0) + 2;
+	struct l3_taps *taps = calloc((size_t)dst_n, sizeof(*taps));
+	float *weights = calloc((size_t)dst_n * (size_t)max_taps, sizeof(float));
+	if (!taps || !weights) {
+		free(taps);
+		free(weights);
+		return NULL;
+	}
+	for (int d = 0; d < dst_n; d++) {
+		double center = (d + crop_off + 0.5) * inv_k - 0.5;
+		int left = (int)floor(center - support);
+		int right = (int)ceil(center + support);
+		if (left < 0) left = 0;
+		if (right >= src_n) right = src_n - 1;
+		int cnt = right - left + 1;
+		float *w = weights + (size_t)d * (size_t)max_taps;
+		double sum = 0.0;
+		for (int i = 0; i < cnt; i++) {
+			double wt = lanczos3_weight((left + i - center) * fscale);
+			w[i] = (float)wt;
+			sum += wt;
+		}
+		if (sum != 0.0) {
+			float inv = (float)(1.0 / sum);
+			for (int i = 0; i < cnt; i++) w[i] *= inv;
+		} else if (cnt > 0) {
+			w[0] = 1.0f;
+		}
+		int i0 = (int)floor(center);
+		if (i0 < 0) i0 = 0;
+		if (i0 >= src_n) i0 = src_n - 1;
+		int i1 = i0 + 1 < src_n ? i0 + 1 : i0;
+		taps[d].start = left;
+		taps[d].count = cnt;
+		taps[d].i0 = i0;
+		taps[d].i1 = i1;
+		taps[d].w = w;
+	}
+	return taps;
+}
+
+static void l3_free_taps(struct l3_taps *taps) {
+	if (!taps) return;
+	free(taps[0].w);
+	free(taps);
+}
+
+/* A photo scaled to cover a rectangle sized between min_pw x min_ph and
+ * max_pw x max_ph pixels (preserving the photo's upright aspect ratio instead
+ * of needlessly zooming and cropping for parallax headroom it doesn't have),
+ * cropped about its middle, as a cairo image (premultiplied ARGB).
+ * Uses separable anti-ringed Lanczos-3 resampling instead of bilinear blur. */
+static cairo_surface_t *image_cover_adaptive(const char *path,
+		int min_pw, int min_ph, int max_pw, int max_ph, int *out_pw, int *out_ph) {
 	GError *error = NULL;
 	GdkPixbuf *src = gdk_pixbuf_new_from_file(path, &error);
 	if (!src) {
@@ -5693,31 +6125,152 @@ static cairo_surface_t *image_cover(const char *path, int pw, int ph) {
 	GdkPixbuf *upright = gdk_pixbuf_apply_embedded_orientation(src);
 	g_object_unref(src);
 	int sw = gdk_pixbuf_get_width(upright), sh = gdk_pixbuf_get_height(upright);
+	int pw = min_pw, ph = min_ph;
+	if (max_ph > min_ph && sw > 0 && sh > 0) {
+		int nat_ph = (int)ceil((double)sh * pw / sw);
+		ph = nat_ph < min_ph ? min_ph : nat_ph > max_ph ? max_ph : nat_ph;
+	} else if (max_pw > min_pw && sw > 0 && sh > 0) {
+		int nat_pw = (int)ceil((double)sw * ph / sh);
+		pw = nat_pw < min_pw ? min_pw : nat_pw > max_pw ? max_pw : nat_pw;
+	}
 	double k = fmax((double)pw / sw, (double)ph / sh);
-	int cw = (int)ceil(sw * k), ch = (int)ceil(sh * k);
-	GdkPixbuf *scaled = gdk_pixbuf_scale_simple(upright, cw, ch, GDK_INTERP_BILINEAR);
-	g_object_unref(upright);
-	if (!scaled) {
+	double cw = sw * k, ch = sh * k;
+	double ox = (cw - pw) * 0.5, oy = (ch - ph) * 0.5;
+	if (ox < 0.0) ox = 0.0;
+	if (oy < 0.0) oy = 0.0;
+	int n = gdk_pixbuf_get_n_channels(upright);
+	int sstride = gdk_pixbuf_get_rowstride(upright);
+	const guchar *sp = gdk_pixbuf_read_pixels(upright);
+
+	cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+	if (cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(out);
+		g_object_unref(upright);
 		return NULL;
 	}
-	cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
 	cairo_surface_flush(out);
-	int ox = (cw - pw) / 2, oy = (ch - ph) / 2, n = gdk_pixbuf_get_n_channels(scaled);
-	int sstride = gdk_pixbuf_get_rowstride(scaled), dstride = cairo_image_surface_get_stride(out);
-	const guchar *sp = gdk_pixbuf_read_pixels(scaled);
+	int dstride = cairo_image_surface_get_stride(out);
 	unsigned char *dp = cairo_image_surface_get_data(out);
-	for (int y = 0; y < ph; y++) {
-		const guchar *row = sp + (size_t)(y + oy) * sstride + (size_t)ox * n;
-		uint32_t *drow = (uint32_t *)(dp + (size_t)y * dstride);
-		for (int x = 0; x < pw; x++, row += n) {
-			uint32_t a = n == 4 ? row[3] : 255;
-			drow[x] = a << 24 | (uint32_t)(row[0] * a / 255) << 16 |
-				(uint32_t)(row[1] * a / 255) << 8 | (uint32_t)(row[2] * a / 255);
+
+	struct l3_taps *xt = l3_build_taps(sw, pw, ox, k);
+	struct l3_taps *yt = l3_build_taps(sh, ph, oy, k);
+	int nc = n >= 4 ? 4 : 3;
+	bool used_l3 = false;
+	if (xt && yt && sh > 0 && pw > 0) {
+		int sy_min = sh - 1, sy_max = 0;
+		for (int y = 0; y < ph; y++) {
+			if (yt[y].start < sy_min) sy_min = yt[y].start;
+			int end = yt[y].start + yt[y].count - 1;
+			if (end > sy_max) sy_max = end;
+		}
+		int mid_h = sy_max - sy_min + 1;
+		float *tmp = malloc((size_t)mid_h * (size_t)pw * (size_t)nc * sizeof(float));
+		if (tmp) {
+			/* Horizontal pass: only rows needed for the vertical crop window */
+			for (int my = 0; my < mid_h; my++) {
+				const guchar *srow = sp + (size_t)(sy_min + my) * sstride;
+				float *mrow = tmp + (size_t)my * (size_t)pw * (size_t)nc;
+				for (int x = 0; x < pw; x++) {
+					const struct l3_taps *t = &xt[x];
+					float acc[4] = { 0, 0, 0, 0 };
+					for (int i = 0; i < t->count; i++) {
+						const guchar *p = srow + (size_t)(t->start + i) * n;
+						float wt = t->w[i];
+						for (int c = 0; c < nc; c++) acc[c] += p[c] * wt;
+					}
+					const guchar *p0 = srow + (size_t)t->i0 * n;
+					const guchar *p1 = srow + (size_t)t->i1 * n;
+					for (int c = 0; c < nc; c++) {
+						float lo = (float)(p0[c] < p1[c] ? p0[c] : p1[c]);
+						float hi = (float)(p0[c] > p1[c] ? p0[c] : p1[c]);
+						float v = acc[c] < lo ? lo : acc[c] > hi ? hi : acc[c];
+						mrow[x * nc + c] = v;
+					}
+				}
+			}
+			/* Vertical pass -> premultiplied Cairo ARGB32 (BGRA byte order on LE) */
+			for (int y = 0; y < ph; y++) {
+				const struct l3_taps *t = &yt[y];
+				uint32_t *drow = (uint32_t *)(dp + (size_t)y * dstride);
+				int r0 = t->i0 - sy_min, r1 = t->i1 - sy_min;
+				const float *mr0 = tmp + (size_t)r0 * (size_t)pw * (size_t)nc;
+				const float *mr1 = tmp + (size_t)r1 * (size_t)pw * (size_t)nc;
+				for (int x = 0; x < pw; x++) {
+					float acc[4] = { 0, 0, 0, 255.0f };
+					if (nc == 3) {
+						acc[0] = acc[1] = acc[2] = 0;
+						for (int i = 0; i < t->count; i++) {
+							const float *m = tmp + ((size_t)(t->start - sy_min + i) * pw + x) * 3;
+							float wt = t->w[i];
+							acc[0] += m[0] * wt;
+							acc[1] += m[1] * wt;
+							acc[2] += m[2] * wt;
+						}
+					} else {
+						acc[0] = acc[1] = acc[2] = acc[3] = 0;
+						for (int i = 0; i < t->count; i++) {
+							const float *m = tmp + ((size_t)(t->start - sy_min + i) * pw + x) * 4;
+							float wt = t->w[i];
+							acc[0] += m[0] * wt;
+							acc[1] += m[1] * wt;
+							acc[2] += m[2] * wt;
+							acc[3] += m[3] * wt;
+						}
+					}
+					uint32_t chv[4] = { 0, 0, 0, 255 };
+					for (int c = 0; c < nc; c++) {
+						float v0 = mr0[x * nc + c], v1 = mr1[x * nc + c];
+						float lo = v0 < v1 ? v0 : v1;
+						float hi = v0 > v1 ? v0 : v1;
+						float v = acc[c] < lo ? lo : acc[c] > hi ? hi : acc[c];
+						int iv = (int)(v + 0.5f);
+						chv[c] = (uint32_t)(iv < 0 ? 0 : iv > 255 ? 255 : iv);
+					}
+					uint32_t a = chv[3];
+					drow[x] = a << 24 | (chv[0] * a / 255) << 16 |
+						(chv[1] * a / 255) << 8 | (chv[2] * a / 255);
+				}
+			}
+			free(tmp);
+			used_l3 = true;
 		}
 	}
+	l3_free_taps(xt);
+	l3_free_taps(yt);
+
+	if (!used_l3) {
+		int icw = (int)ceil(cw), ich = (int)ceil(ch);
+		if (icw < pw) icw = pw;
+		if (ich < ph) ich = ph;
+		GdkPixbuf *scaled = gdk_pixbuf_scale_simple(upright, icw, ich, GDK_INTERP_HYPER);
+		if (!scaled) {
+			g_object_unref(upright);
+			cairo_surface_destroy(out);
+			return NULL;
+		}
+		int iox = (icw - pw) / 2, ioy = (ich - ph) / 2;
+		int scs = gdk_pixbuf_get_rowstride(scaled);
+		const guchar *ssp = gdk_pixbuf_read_pixels(scaled);
+		for (int y = 0; y < ph; y++) {
+			const guchar *row = ssp + (size_t)(y + ioy) * scs + (size_t)iox * n;
+			uint32_t *drow = (uint32_t *)(dp + (size_t)y * dstride);
+			for (int x = 0; x < pw; x++, row += n) {
+				uint32_t a = n == 4 ? row[3] : 255;
+				drow[x] = a << 24 | (uint32_t)(row[0] * a / 255) << 16 |
+					(uint32_t)(row[1] * a / 255) << 8 | (uint32_t)(row[2] * a / 255);
+			}
+		}
+		g_object_unref(scaled);
+	}
+	g_object_unref(upright);
 	cairo_surface_mark_dirty(out);
-	g_object_unref(scaled);
+	if (out_pw) *out_pw = pw;
+	if (out_ph) *out_ph = ph;
 	return out;
+}
+
+static cairo_surface_t *image_cover(const char *path, int pw, int ph) {
+	return image_cover_adaptive(path, pw, ph, pw, ph, NULL, NULL);
 }
 
 /* The lock status row's ink, chosen from the lock wallpaper's brightness under
@@ -5779,43 +6332,82 @@ static void walls_load(struct zt_server *server) {
 		cairo_surface_destroy(server->lock_wall_land);
 		server->lock_wall_land = NULL;
 	}
+	int out_pw = (int)ceil(server->width * server->scale);
+	int out_ph = (int)ceil(server->height * server->scale);
+	if (server->output && server->output->wlr_output) {
+		struct wlr_output *out = server->output->wlr_output;
+		const struct wlr_output_mode *m = out->current_mode;
+		int mw = m ? m->width : out->width;
+		int mh = m ? m->height : out->height;
+		if (g_panel_turn) { int tmp = mw; mw = mh; mh = tmp; }
+		if (mw > 0 && mh > 0) { out_pw = mw; out_ph = mh; }
+	}
 	if (server->lock_wall_path[0]) {
-		server->lock_wall = image_cover(server->lock_wall_path,
-			(int)ceil(server->width * server->scale), (int)ceil(server->height * server->scale));
+		server->lock_wall = image_cover(server->lock_wall_path, out_pw, out_ph);
 	}
 	lock_wall_ink(server);	/* pick the lock status ink from the new wallpaper, once */
 	/* the landscape photo is made again when it is next wanted (walls_land) */
 	server->wall_land_w = 0;
 	server->wall_h = 0;
 	if (server->start_wall_path[0]) {
-		double h = server->height * WALL_TALL;
-		cairo_surface_t *img = image_cover(server->start_wall_path,
-			(int)ceil(server->width * server->scale), (int)ceil(h * server->scale));
+		int min_pw = out_pw;
+		int min_ph = out_ph;
+		int max_ph = (int)ceil((double)out_ph * WALL_TALL);
+		int pw = 0, ph = 0;
+		cairo_surface_t *img = image_cover_adaptive(server->start_wall_path,
+			min_pw, min_ph, min_pw, max_ph, &pw, &ph);
 		if (img) {
+			double w = (double)pw / server->scale;
+			double h = (double)ph / server->scale;
 			cairo_t *cr;
-			struct zt_buffer *buffer = zt_buffer_create(server, server->width, h, &cr);
-			cairo_scale(cr, 1.0 / server->scale, 1.0 / server->scale);
-			cairo_set_source_surface(cr, img, 0, 0);
-			cairo_paint(cr);
+			struct zt_buffer *buffer = zt_buffer_create(server, w, h, &cr);
+			/* Direct 1:1 row copy avoids any Cairo fractional-scale resampling */
+			buffer->pw = pw;
+			buffer->ph = ph;
+			cairo_surface_flush(img);
+			cairo_surface_flush(buffer->surface);
+			int sstride = cairo_image_surface_get_stride(img);
+			int dstride = cairo_image_surface_get_stride(buffer->surface);
+			const unsigned char *sp = cairo_image_surface_get_data(img);
+			unsigned char *dp = cairo_image_surface_get_data(buffer->surface);
+			size_t row_bytes = (size_t)pw * 4;
+			for (int y = 0; y < ph; y++) {
+				memcpy(dp + (size_t)y * dstride, sp + (size_t)y * sstride, row_bytes);
+			}
+			cairo_surface_mark_dirty(buffer->surface);
 			cairo_surface_destroy(img);
 			g_dump_name = "start-wallpaper";
 			zt_buffer_show(server, &server->wall_layer, buffer, cr, server->width, h);
 			server->wall_h = h;
+			wlr_log(WLR_INFO, "wallpaper: start %dx%d px (%.2fx screen height, lanczos3)",
+				pw, ph, (double)ph / out_ph);
 		}
 	}
 }
 
-/* Start's photo for landscape: the view's height tall, and WALL_TALL of
+/* Start's photo for landscape: the view's height tall, and up to WALL_TALL of
  * the view's width wide for its parallax along the scroll (which runs across
  * there). `img` was decoded at that size by rot_prep's thread; drawn into a
  * layer here (and freed), once, and kept until the photo changes. */
 static void wall_land_upload(struct zt_server *server, cairo_surface_t *img) {
-	double w = server->height * WALL_TALL, h = server->width;	/* (the landscape view: 740 x 360) */
+	int pw = cairo_image_surface_get_width(img);
+	int ph = cairo_image_surface_get_height(img);
+	double w = (double)pw / server->scale, h = (double)ph / server->scale;
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, w, h, &cr);
-	cairo_scale(cr, 1.0 / server->scale, 1.0 / server->scale);
-	cairo_set_source_surface(cr, img, 0, 0);
-	cairo_paint(cr);
+	buffer->pw = pw;
+	buffer->ph = ph;
+	cairo_surface_flush(img);
+	cairo_surface_flush(buffer->surface);
+	int sstride = cairo_image_surface_get_stride(img);
+	int dstride = cairo_image_surface_get_stride(buffer->surface);
+	const unsigned char *sp = cairo_image_surface_get_data(img);
+	unsigned char *dp = cairo_image_surface_get_data(buffer->surface);
+	size_t row_bytes = (size_t)pw * 4;
+	for (int y = 0; y < ph; y++) {
+		memcpy(dp + (size_t)y * dstride, sp + (size_t)y * sstride, row_bytes);
+	}
+	cairo_surface_mark_dirty(buffer->surface);
 	cairo_surface_destroy(img);
 	g_dump_name = "start-wallpaper-landscape";
 	zt_buffer_show(server, &server->wall_land, buffer, cr, w, h);
@@ -5825,51 +6417,93 @@ static void wall_land_upload(struct zt_server *server, cairo_surface_t *img) {
 /* A tile's window onto Start's photo: the part of it behind the tile, drawn
  * with the tile's own transform (`m`, before its last scale to w x h), so it
  * leans and turns with the tile. The photo rides at WALL_PARALLAX of the
- * scroll. */
+ * scroll whenever the photo has extra headroom beyond the screen. */
 static void wall_under(struct zt_server *server, const float model[16], double tx, double ty,
 		double tw, double th, float alpha) {
 	if (server->orient % 180) {
 		/* landscape: the same along x, on the photo made for it */
 		struct zt_layer *w = &server->wall_land;
-		if (server->wall_land_w <= 0 || !w->tex || !w->tw || !w->th) {
+		if (server->wall_land_w <= 0 || !w->tex || !w->tw || !w->th || tw <= 0 || th <= 0) {
 			return;
 		}
-		double vw = view_w(server), margin = vw * WALL_MARGIN;
-		double travel = server->scroll * WALL_PARALLAX, most = server->wall_land_w - vw - margin;
+		double s = server->scale;
+		double ww = fmin(server->wall_land_w, (double)w->pw / s);
+		double wh = fmin(w->h, (double)w->ph / s);
+		double vw = view_w(server);
+		double extra = ww > vw ? ww - vw : 0;
+		double margin = fmin(vw * WALL_MARGIN, extra * 0.3);
+		double most = extra - margin;
+		double travel = server->scroll * WALL_PARALLAX;
 		travel = travel < 0 ? 0 : travel > most ? (most > 0 ? most : 0) : travel;
 		double px = land_start_x(server) + tx - server->scroll + margin + travel;
-		double maxx = server->wall_land_w - tw, py = area_y(server) + ty, maxy = w->h - th;
-		px = px < 0 ? 0 : px > maxx ? maxx : px;
-		py = py < 0 ? 0 : py > maxy ? maxy : py;
-		double s = server->scale;
-		server->uv_off[0] = (float)(px * s / w->tw);
-		server->uv_off[1] = (float)(py * s / w->th);
-		quad(server, GL_TEXTURE_2D, w->tex, model, alpha, true, true,
-			(float)(tw * s / w->tw), (float)(th * s / w->th));
+		double py = area_y(server) + ty;
+		double clip_l = px < 0 ? -px : 0, clip_r = px + tw > ww ? px + tw - ww : 0;
+		double clip_t = py < 0 ? -py : 0, clip_b = py + th > wh ? py + th - wh : 0;
+		double vis_w = tw - clip_l - clip_r, vis_h = th - clip_t - clip_b;
+		if (vis_w <= 0 || vis_h <= 0) {
+			return;
+		}
+		float wm[16];
+		memcpy(wm, model, sizeof(wm));
+		if (clip_l > 0 || clip_t > 0 || vis_w < tw || vis_h < th) {
+			mat_translate(wm, (float)(clip_l / tw), (float)(clip_t / th));
+			mat_scale(wm, (float)(vis_w / tw), (float)(vis_h / th));
+		}
+		double u0 = round((px + clip_l) * s);
+		double v0 = round((py + clip_t) * s);
+		if (u0 < 0) u0 = 0;
+		if (v0 < 0) v0 = 0;
+		if (u0 > w->pw) u0 = w->pw;
+		if (v0 > w->ph) v0 = w->ph;
+		double uw = vis_w * s, vh = vis_h * s;
+		if (u0 + uw > w->pw) uw = w->pw - u0;
+		if (v0 + vh > w->ph) vh = w->ph - v0;
+		server->uv_off[0] = (float)(u0 / w->tw);
+		server->uv_off[1] = (float)(v0 / w->th);
+		quad(server, GL_TEXTURE_2D, w->tex, wm, alpha, true, true,
+			(float)(uw / w->tw), (float)(vh / w->th));
 		server->uv_off[0] = server->uv_off[1] = 0;
 		return;
 	}
 	struct zt_layer *w = &server->wall_layer;
-	if (server->wall_h <= 0 || !w->tex || !w->tw || !w->th) {
+	if (server->wall_h <= 0 || !w->tex || !w->tw || !w->th || tw <= 0 || th <= 0) {
 		return;
 	}
-	/* The photo is one picture behind all the tiles: a band above the screen
-	 * (WALL_MARGIN of its height) for tiles leaving at the top, and its
-	 * travel at WALL_PARALLAX of the scroll, stopped for all of them at once
-	 * where the photo ends. Each tile's own window used to be clamped at the
-	 * photo's top edge, so a tile scrolling out above stopped moving its
-	 * photo and the picture inside it froze. */
-	double margin = server->height * WALL_MARGIN;
-	double travel = server->scroll * WALL_PARALLAX, most = server->wall_h - server->height - margin;
-	travel = travel < 0 ? 0 : travel > most ? (most > 0 ? most : 0) : travel;
-	double py = STATUS_H + ty - server->scroll + margin + travel;
-	double max = server->wall_h - th;
-	py = py < 0 ? 0 : py > max ? max : py;
 	double s = server->scale;
-	server->uv_off[0] = (float)(tx * s / w->tw);
-	server->uv_off[1] = (float)(py * s / w->th);
-	quad(server, GL_TEXTURE_2D, w->tex, model, alpha, true, true,
-		(float)(tw * s / w->tw), (float)(th * s / w->th));
+	double ww = fmin((double)server->width, (double)w->pw / s);
+	double wh = fmin(server->wall_h, (double)w->ph / s);
+	double extra = wh > server->height ? wh - server->height : 0;
+	double margin = fmin(server->height * WALL_MARGIN, extra * 0.3);
+	double most = extra - margin;
+	double travel = server->scroll * WALL_PARALLAX;
+	travel = travel < 0 ? 0 : travel > most ? (most > 0 ? most : 0) : travel;
+	double px = tx;
+	double py = STATUS_H + ty - server->scroll + margin + travel;
+	double clip_l = px < 0 ? -px : 0, clip_r = px + tw > ww ? px + tw - ww : 0;
+	double clip_t = py < 0 ? -py : 0, clip_b = py + th > wh ? py + th - wh : 0;
+	double vis_w = tw - clip_l - clip_r, vis_h = th - clip_t - clip_b;
+	if (vis_w <= 0 || vis_h <= 0) {
+		return;
+	}
+	float wm[16];
+	memcpy(wm, model, sizeof(wm));
+	if (clip_l > 0 || clip_t > 0 || vis_w < tw || vis_h < th) {
+		mat_translate(wm, (float)(clip_l / tw), (float)(clip_t / th));
+		mat_scale(wm, (float)(vis_w / tw), (float)(vis_h / th));
+	}
+	double u0 = round((px + clip_l) * s);
+	double v0 = round((py + clip_t) * s);
+	if (u0 < 0) u0 = 0;
+	if (v0 < 0) v0 = 0;
+	if (u0 > w->pw) u0 = w->pw;
+	if (v0 > w->ph) v0 = w->ph;
+	double uw = vis_w * s, vh = vis_h * s;
+	if (u0 + uw > w->pw) uw = w->pw - u0;
+	if (v0 + vh > w->ph) vh = w->ph - v0;
+	server->uv_off[0] = (float)(u0 / w->tw);
+	server->uv_off[1] = (float)(v0 / w->th);
+	quad(server, GL_TEXTURE_2D, w->tex, wm, alpha, true, true,
+		(float)(uw / w->tw), (float)(vh / w->th));
 	server->uv_off[0] = server->uv_off[1] = 0;
 }
 
@@ -5995,44 +6629,1319 @@ static void tile_badge(cairo_t *cr, const struct tile *t, const char *badge) {
 	}
 }
 
-static void draw_tile(struct zt_server *server, int i) {
-	struct tile *t = &server->tiles[i];
+/* ---- WP 8.1 Unified Live Tile Engine Helpers ------------------------------- */
+
+static void tile_key(const struct tile *t, char *out, size_t size);
+static bool tile_on_screen(struct zt_server *server, const struct tile *t);
+
+static uint64_t wp81_fnv1a(const void *data, size_t len) {
+	const unsigned char *p = data;
+	uint64_t h = 1469598103934665603ULL;
+	for (size_t i = 0; i < len; i++) {
+		h = (h ^ p[i]) * 1099511628211ULL;
+	}
+	return h;
+}
+
+static bool wp81_has_active_alarm(const struct tile *t) {
+	if (!t->live || !t->live_lines[0][0]) {
+		return false;
+	}
+	return strcasestr(t->live_lines[0], "no alarm") == NULL &&
+		strcasestr(t->live_lines[0], "off") != t->live_lines[0];
+}
+
+
+/* Crisp WP 8.1 white monochrome twin-bell alarm clock glyph. */
+static void draw_twin_bell_icon(cairo_t *cr, double cx, double cy, double size) {
+	double r = size * 0.34;
+	double body_y = cy + size * 0.072;
+	double lw = size * 0.082;
+	if (lw < 1.3) lw = 1.3;
+	cairo_save(cr);
+	cairo_new_path(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	/* Two solid ear-bells */
+	for (int side = -1; side <= 1; side += 2) {
+		double ang = side < 0 ? (-M_PI * 0.72) : (-M_PI * 0.28);
+		double bx = cx + cos(ang) * (r * 1.29);
+		double by = body_y + sin(ang) * (r * 1.29);
+		cairo_save(cr);
+		cairo_translate(cr, bx, by);
+		cairo_rotate(cr, side * 0.62);
+		cairo_arc(cr, 0, 0, r * 0.43, M_PI, 0);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+		cairo_restore(cr);
+	}
+	/* Circular clock face */
+	cairo_set_line_width(cr, lw);
+	cairo_new_path(cr);
+	cairo_arc(cr, cx, body_y, r, 0, 2 * M_PI);
+	cairo_stroke(cr);
+	/* Crisp 90 deg L-shaped hands (12 and 3 o'clock) */
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+	cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+	cairo_move_to(cr, cx, body_y - r * 0.56);
+	cairo_line_to(cr, cx, body_y);
+	cairo_line_to(cr, cx + r * 0.54, body_y);
+	cairo_stroke(cr);
+	cairo_restore(cr);
+}
+
+static void draw_lock_clock(struct zt_server *server);
+static void screen_set(struct zt_server *server, bool on);
+static void activity(struct zt_server *server);
+
+static enum tile_kind tile_classify(const struct tile *t) {
+	if (strcasestr(t->command, "ztalarms") || strcasecmp(t->label, "Alarms") == 0) {
+		return TK_ALARMS;
+	}
+	if (strcasestr(t->command, "ztcontacts") || strcasecmp(t->label, "People") == 0) {
+		return TK_PEOPLE;
+	}
+	if (strcasestr(t->command, "ztclock") || strcasecmp(t->label, "Clock") == 0) {
+		return TK_CLOCK;
+	}
+	if (strcasestr(t->command, "ztcalendar") || strcasecmp(t->label, "Calendar") == 0) {
+		return TK_CALENDAR;
+	}
+	if (strcasestr(t->command, "ztweather") || strcasestr(t->label, "weather") != NULL) {
+		return TK_WEATHER;
+	}
+	if (strcasestr(t->command, "ztgallery") || strcasecmp(t->label, "Gallery") == 0) {
+		return TK_GALLERY;
+	}
+	if (!strcasestr(t->command, "com.spotify.music") && !strcasestr(t->command, "droidloom") &&
+			(strcasestr(t->command, "ztspotify") || strcasecmp(t->label, "Spotify") == 0)) {
+		return TK_SPOTIFY;
+	}
+	if (strcasestr(t->command, "com.discord.phoenix") || strcasestr(t->label, "discord") != NULL) {
+		return TK_DISCORD_COUNT;
+	}
+	if (strcasestr(t->command, "com.whatsapp") || strcasestr(t->command, "zaptide") ||
+			strcasecmp(t->label, "WhatsApp") == 0 || strcasecmp(t->label, "ZapTide") == 0) {
+		return TK_WHATSAPP;
+	}
+	if (strcasestr(t->command, "zt-droidloom-switch") || strcasecmp(t->label, "Droidloom") == 0 ||
+			strcasecmp(t->label, "Droidloom Switch") == 0) {
+		return TK_DROIDLOOM;
+	}
+	return TK_GENERIC;
+}
+
+/* Effective unread count shown on a tile (never exposes previews on Discord). */
+static int tile_effective_count(const struct tile *t) {
+	if (t->kind == TK_DISCORD_COUNT || t->kind == TK_WHATSAPP) {
+		return t->notif_count > 0 ? t->notif_count : (t->live_count > 0 ? t->live_count : 0);
+	}
+	if (t->kind == TK_CALENDAR || t->kind == TK_PEOPLE || t->kind == TK_CLOCK ||
+			t->kind == TK_WEATHER || t->kind == TK_SPOTIFY || t->kind == TK_GALLERY) {
+		return 0;
+	}
+	if (t->notif_count > 0) {
+		return t->notif_count;
+	}
+	return t->live ? t->live_count : 0;
+}
+
+/* Does this tile currently have a flippable/slidable back face? */
+static bool tile_has_back(const struct tile *t) {
+	if (t->size == TILE_SMALL) {
+		return false;
+	}
+	if (t->kind == TK_DISCORD_COUNT || t->kind == TK_PEOPLE || t->kind == TK_SPOTIFY || t->kind == TK_ALARMS) {
+		return false;	/* Discord is count-only; People/Spotify animate GPU grids directly */
+	}
+	if (t->kind == TK_CLOCK || t->kind == TK_CALENDAR) {
+		return true;
+	}
+	if (t->kind == TK_WEATHER) {
+		return t->live && (t->live_extra[0][0] || t->live_lines[0][0]);
+	}
+	if (t->kind == TK_GALLERY) {
+		return false;	/* static icon tile only */
+	}
+	if (t->kind == TK_DROIDLOOM) {
+		return false;
+	}
+	if (t->kind == TK_WHATSAPP) {
+		return t->notif_count > 0 && t->notif_distinct > 0;
+	}
+	if (t->notif_count > 0) {
+		return true;
+	}
+	return t->live && (t->live_lines[0][0] || t->live_value[0] || t->live_image[0]);
+}
+
+/* Only bind/unbind EGL if caller isn't already inside render_frame(). */
+static bool wp81_gl_enter(struct zt_server *server) {
+	if (!server->egl_context) {
+		return false;
+	}
+	if (eglGetCurrentContext() == server->egl_context) {
+		return false;
+	}
+	return gl_begin(server);
+}
+
+static void wp81_gl_leave(struct zt_server *server, bool owned) {
+	if (owned) {
+		gl_end(server);
+	}
+}
+
+/* Crisp bottom-left gradient vignette texture (1x64) for MixRadio / Gallery. */
+static GLuint wp81_vignette_get(struct zt_server *server) {
+	if (server->vignette_tex) {
+		return server->vignette_tex;
+	}
+	bool had_ctx = (eglGetCurrentContext() == server->egl_context && server->egl_context);
+	bool owned = wp81_gl_enter(server);
+	if (!had_ctx && !owned) {
+		return 0;
+	}
+	unsigned char px[64 * 4];
+	for (int y = 0; y < 64; y++) {
+		float f = (float)y / 63.0f;
+		float a = f < 0.35f ? 0.12f * (1.0f - f / 0.35f) :
+			f < 0.45f ? 0.0f : 0.78f * powf((f - 0.45f) / 0.55f, 1.45f);
+		px[y * 4 + 0] = 0;
+		px[y * 4 + 1] = 0;
+		px[y * 4 + 2] = 0;
+		px[y * 4 + 3] = (unsigned char)(a * 255.0f);
+	}
+	glGenTextures(1, &server->vignette_tex);
+	glBindTexture(GL_TEXTURE_2D, server->vignette_tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	wp81_gl_leave(server, owned);
+	return server->vignette_tex;
+}
+
+/* Pre-bake 6 varied WP 8.1 accent-shaded 1x1 textures for empty People cells. */
+static void people_shades_ensure(struct zt_server *server) {
+	bool wall = server->wall_h > 0;
+	if (server->people_shade_tex[0] && server->people_shade_accent == server->accent &&
+			server->people_shade_wall == wall) {
+		return;
+	}
+	bool had_ctx = (eglGetCurrentContext() == server->egl_context && server->egl_context);
+	bool owned = wp81_gl_enter(server);
+	if (!had_ctx && !owned) {
+		return;
+	}
+	static const float mult[PEOPLE_SHADES] = { 0.62f, 0.78f, 0.92f, 1.04f, 1.16f, 0.50f };
+	/* WP 8.1 translucent tile parity: let continuous Start wallpaper shine through
+	 * with subtle varied dark shading; opaque accent shades when no wallpaper is set. */
+	static const float walpha[PEOPLE_SHADES] = { 0.04f, 0.14f, 0.24f, 0.34f, 0.10f, 0.28f };
+	float r = ((server->accent >> 16) & 0xff) / 255.0f;
+	float g = ((server->accent >> 8) & 0xff) / 255.0f;
+	float b = (server->accent & 0xff) / 255.0f;
+	for (int i = 0; i < PEOPLE_SHADES; i++) {
+		if (!server->people_shade_tex[i]) {
+			glGenTextures(1, &server->people_shade_tex[i]);
+		}
+		unsigned char px[4];
+		if (wall) {
+			/* Subtle translucent dark shade over pixel-aligned Start wallpaper */
+			px[0] = 0;
+			px[1] = 0;
+			px[2] = 0;
+			px[3] = (unsigned char)(walpha[i] * 255.0f);
+		} else {
+			float rr = fminf(1.0f, r * mult[i]), gg = fminf(1.0f, g * mult[i]), bb = fminf(1.0f, b * mult[i]);
+			/* RGBA premultiplied in GL_RGBA order; quad(..., swap_rb=true) swaps R<->B */
+			px[0] = (unsigned char)(bb * 255.0f);
+			px[1] = (unsigned char)(gg * 255.0f);
+			px[2] = (unsigned char)(rr * 255.0f);
+			px[3] = 255;
+		}
+		glBindTexture(GL_TEXTURE_2D, server->people_shade_tex[i]);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
+	glBindTexture(GL_TEXTURE_2D, 0);
+	wp81_gl_leave(server, owned);
+	server->people_shade_accent = server->accent;
+	server->people_shade_wall = wall;
+}
+
+static void wp81_layer_free(struct zt_server *server, struct zt_layer *l) {
+	if (!l->tex) {
+		return;
+	}
+	bool had_ctx = (eglGetCurrentContext() == server->egl_context && server->egl_context);
+	bool owned = wp81_gl_enter(server);
+	if (had_ctx || owned) {
+		glDeleteTextures(1, &l->tex);
+		wp81_gl_leave(server, owned);
+	}
+	memset(l, 0, sizeof(*l));
+}
+
+static void wp81_upload_image_square(struct zt_server *server, struct zt_layer *dst,
+		const char *path, int px) {
+	cairo_surface_t *art = image_cover(path, px, px);
+	if (!art) {
+		return;
+	}
 	cairo_t *cr;
-	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
+	double pt = px / (server->scale > 0 ? server->scale : 1.0);
+	struct zt_buffer *buf = zt_buffer_create(server, pt, pt, &cr);
+	cairo_scale(cr, 1.0 / (server->scale > 0 ? server->scale : 1.0),
+		1.0 / (server->scale > 0 ? server->scale : 1.0));
+	cairo_set_source_surface(cr, art, 0, 0);
+	cairo_paint(cr);
+	cairo_surface_destroy(art);
+	zt_buffer_show(server, dst, buf, cr, pt, pt);
+}
+
+/* Upload album art at full native resolution with trilinear mipmaps (no
+ * premature downscaling or Cairo padding blur). Aspect-fill crop happens in
+ * UV space during drawing so the cover stays razor-sharp at any tile ratio. */
+static pthread_mutex_t wp81_decode_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static unsigned char *wp81_decode_image_rgba(const char *path, int *out_w, int *out_h) {
+	*out_w = *out_h = 0;
+	pthread_mutex_lock(&wp81_decode_mu);
+	GError *error = NULL;
+	GdkPixbuf *src = gdk_pixbuf_new_from_file(path, &error);
+	if (!src) {
+		g_clear_error(&error);
+		pthread_mutex_unlock(&wp81_decode_mu);
+		return NULL;
+	}
+	GdkPixbuf *upright = gdk_pixbuf_apply_embedded_orientation(src);
+	g_object_unref(src);
+	int nw = gdk_pixbuf_get_width(upright), nh = gdk_pixbuf_get_height(upright);
+	if (nw <= 0 || nh <= 0) {
+		g_object_unref(upright);
+		pthread_mutex_unlock(&wp81_decode_mu);
+		return NULL;
+	}
+	int max_dim = 2048;
+	if (nw > max_dim || nh > max_dim) {
+		double k = (double)max_dim / (double)(nw > nh ? nw : nh);
+		int dw = (int)llround(nw * k), dh = (int)llround(nh * k);
+		if (dw < 1) dw = 1;
+		if (dh < 1) dh = 1;
+		GdkPixbuf *scaled = gdk_pixbuf_scale_simple(upright, dw, dh, GDK_INTERP_HYPER);
+		g_object_unref(upright);
+		if (!scaled) {
+			pthread_mutex_unlock(&wp81_decode_mu);
+			return NULL;
+		}
+		upright = scaled;
+		nw = dw;
+		nh = dh;
+	}
+	int n = gdk_pixbuf_get_n_channels(upright);
+	int sstride = gdk_pixbuf_get_rowstride(upright);
+	const guchar *sp = gdk_pixbuf_read_pixels(upright);
+	unsigned char *rgba = malloc((size_t)nw * (size_t)nh * 4);
+	if (!rgba) {
+		g_object_unref(upright);
+		pthread_mutex_unlock(&wp81_decode_mu);
+		return NULL;
+	}
+	for (int y = 0; y < nh; y++) {
+		const guchar *row = sp + (size_t)y * (size_t)sstride;
+		unsigned char *drow = rgba + (size_t)y * (size_t)nw * 4;
+		for (int x = 0; x < nw; x++, row += n, drow += 4) {
+			unsigned int a = (n == 4) ? row[3] : 255u;
+			drow[0] = (unsigned char)((row[0] * a) / 255u);
+			drow[1] = (unsigned char)((row[1] * a) / 255u);
+			drow[2] = (unsigned char)((row[2] * a) / 255u);
+			drow[3] = (unsigned char)a;
+		}
+	}
+	g_object_unref(upright);
+	pthread_mutex_unlock(&wp81_decode_mu);
+	*out_w = nw;
+	*out_h = nh;
+	return rgba;
+}
+
+static void wp81_gl_upload_rgba(struct zt_server *server, struct zt_layer *dst,
+		unsigned char *rgba, int nw, int nh) {
+	if (!rgba || nw <= 0 || nh <= 0) {
+		return;
+	}
+	bool had_ctx = (eglGetCurrentContext() == server->egl_context && server->egl_context);
+	bool owned = wp81_gl_enter(server);
+	if (!had_ctx && !owned) {
+		return;
+	}
+	if (!dst->tex) {
+		glGenTextures(1, &dst->tex);
+	}
+	glBindTexture(GL_TEXTURE_2D, dst->tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+#ifdef GL_UNPACK_ROW_LENGTH_EXT
+	glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
+#endif
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, nw, nh, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+	glGenerateMipmap(GL_TEXTURE_2D);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+#ifdef GL_EXT_texture_filter_anisotropic
+	{
+		static int aniso_checked;
+		static float aniso_max;
+		if (!aniso_checked) {
+			aniso_checked = 1;
+			const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+			if (ext && strstr(ext, "GL_EXT_texture_filter_anisotropic")) {
+				glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &aniso_max);
+				if (aniso_max > 8.0f) aniso_max = 8.0f;
+			}
+		}
+		if (aniso_max >= 2.0f) {
+			glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso_max);
+		}
+	}
+#endif
+	glBindTexture(GL_TEXTURE_2D, 0);
+	wp81_gl_leave(server, owned);
+
+	dst->pw = dst->tw = nw;
+	dst->ph = dst->th = nh;
+	dst->w = nw / (server->scale > 0 ? server->scale : 1.0);
+	dst->h = nh / (server->scale > 0 ? server->scale : 1.0);
+	dst->mip = true;
+}
+
+static void wp81_upload_image_native(struct zt_server *server, struct zt_layer *dst,
+		const char *path) {
+	int nw = 0, nh = 0;
+	unsigned char *rgba = wp81_decode_image_rgba(path, &nw, &nh);
+	if (!rgba) {
+		return;
+	}
+	wp81_gl_upload_rgba(server, dst, rgba, nw, nh);
+	free(rgba);
+}
+
+static void people_cells_seed(struct zt_server *server) {
+	uint32_t now = now_ms();
+	for (int i = 0; i < PEOPLE_MAX_CELLS; i++) {
+		struct wp81_cell *c = &server->people_cells[i];
+		c->flip = 0.0f;
+		c->slide = 0.0f;
+		c->pending_swap = false;
+		if (server->people_n > 0) {
+			c->front = (i % (server->people_n + 2) < server->people_n) ?
+				(i % server->people_n) : -(1 + (i % PEOPLE_SHADES));
+			c->back = (c->front + 1) % server->people_n;
+		} else {
+			c->front = -(1 + ((i * 5 + 1) % PEOPLE_SHADES));
+			c->back = -(1 + ((i * 3 + 2) % PEOPLE_SHADES));
+		}
+		c->axis_y = (i % 2) == 0;
+		c->is_slide = false;
+		c->next_ms = now + 1500 + (uint32_t)((i * 733) % 2600);
+	}
+	server->people_next_burst_ms = now + 1800;
+}
+
+static void people_photos_load(struct zt_server *server) {
+	const char *home = getenv("HOME");
+	char dir[320];
+	snprintf(dir, sizeof(dir), "%s/.local/share/ztmetro/contact-photos", home ? home : "/tmp");
+	for (int i = 0; i < server->people_n; i++) {
+		wp81_layer_free(server, &server->people_photo[i]);
+	}
+	server->people_n = 0;
+	server->people_loaded = true;
+	DIR *d = opendir(dir);
+	if (d) {
+		struct dirent *e;
+		int px = (int)ceil(64 * (server->scale > 0 ? server->scale : 2.0));
+		if (px < 96) px = 96;
+		if (px > 180) px = 180;
+		while ((e = readdir(d)) && server->people_n < PEOPLE_MAX_PHOTOS) {
+			if (e->d_name[0] == '.') continue;
+			size_t len = strlen(e->d_name);
+			if (len < 4) continue;
+			if (strcasecmp(e->d_name + len - 4, ".jpg") != 0 &&
+					strcasecmp(e->d_name + len - 4, ".png") != 0 &&
+					(len < 5 || strcasecmp(e->d_name + len - 5, ".jpeg") != 0)) {
+				continue;
+			}
+			char path[512];
+			snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+			struct zt_layer *l = &server->people_photo[server->people_n];
+			wp81_upload_image_square(server, l, path, px);
+			if (l->tex) {
+				server->people_n++;
+			}
+		}
+		closedir(d);
+	}
+	people_cells_seed(server);
+}
+
+static int people_watch_readable(int fd, uint32_t mask, void *data) {
+	struct zt_server *server = data;
+	char buf[1024];
+	while (read(fd, buf, sizeof(buf)) > 0) {}
+	people_photos_load(server);
+	damage(server);
+	return 0;
+}
+
+static void people_watch_start(struct zt_server *server) {
+	const char *home = getenv("HOME");
+	char dir[320];
+	snprintf(dir, sizeof(dir), "%s/.local/share/ztmetro/contact-photos", home ? home : "/tmp");
+	mkdir(dir, 0755);
+	int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (fd < 0) return;
+	if (inotify_add_watch(fd, dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM) < 0) {
+		close(fd);
+		return;
+	}
+	server->people_fd = fd;
+	server->people_source = wl_event_loop_add_fd(server->loop, fd, WL_EVENT_READABLE,
+		people_watch_readable, server);
+}
+
+/* ---- Spotify / Nokia MixRadio Disk Art Cache ------------------------------- */
+
+static void wp81_cache_root(char *out, size_t size) {
+	const char *home = getenv("HOME");
+	snprintf(out, size, "%s/.cache/ztmetro", home ? home : "/tmp");
+	mkdir(out, 0700);
+}
+
+static void spotify_cache_dir(char *out, size_t size) {
+	char root[300];
+	wp81_cache_root(root, sizeof(root));
+	snprintf(out, size, "%s/spotify-art", root);
+}
+
+static void wp81_strip_ctrl(char *dst, size_t size, const char *src) {
+	size_t j = 0;
+	if (!src) { dst[0] = 0; return; }
+	for (size_t i = 0; src[i] && j + 1 < size; i++) {
+		unsigned char c = (unsigned char)src[i];
+		dst[j++] = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+	}
+	dst[j] = 0;
+}
+
+static void wp81_atomic_write(const char *path, const char *buf, size_t len) {
+	char tmp[520];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0) return;
+	size_t off = 0;
+	bool ok = true;
+	while (off < len) {
+		ssize_t w = write(fd, buf + off, len - off);
+		if (w <= 0) { ok = false; break; }
+		off += (size_t)w;
+	}
+	if (ok) fsync(fd);
+	close(fd);
+	if (ok) rename(tmp, path);
+	else unlink(tmp);
+}
+
+static void wp81_spotify_state_save(const struct zt_server *server, const struct tile *t) {
+	char root[300], path[340], tr[128], ar[96], buf[320];
+	wp81_cache_root(root, sizeof(root));
+	snprintf(path, sizeof(path), "%s/spotify-state", root);
+	wp81_strip_ctrl(tr, sizeof(tr), t->mr_track);
+	wp81_strip_ctrl(ar, sizeof(ar), t->mr_artist);
+	unsigned long long h = (unsigned long long)server->spotify_saved_hash;
+	int n = snprintf(buf, sizeof(buf), "%s\x1f%s\x1f%016llx\n", tr, ar, h);
+	if (n > 0 && (size_t)n < sizeof(buf)) {
+		wp81_atomic_write(path, buf, (size_t)n);
+	}
+}
+
+static void wp81_spotify_state_load(struct zt_server *server, struct tile *t) {
+	char root[300], path[340], line[384];
+	wp81_cache_root(root, sizeof(root));
+	snprintf(path, sizeof(path), "%s/spotify-state", root);
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	if (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\n")] = 0;
+		char *sep1 = strchr(line, '\x1f');
+		char *sep2 = sep1 ? strchr(sep1 + 1, '\x1f') : NULL;
+		if (sep1 && sep2) {
+			*sep1 = 0;
+			*sep2 = 0;
+			if (!t->mr_track[0] && line[0]) {
+				snprintf(t->mr_track, sizeof(t->mr_track), "%s", line);
+				snprintf(t->mr_artist, sizeof(t->mr_artist), "%s", sep1 + 1);
+				t->mr_playing = false;
+				t->mr_overlay = t->size != TILE_SMALL ? 1.0f : 0.0f;
+				t->mr_change_ms = now_ms();
+			}
+			server->spotify_saved_hash = strtoull(sep2 + 1, NULL, 16);
+		}
+	}
+	fclose(f);
+}
+
+struct spotify_file_ent {
+	char name[96];
+	int64_t mt;
+};
+
+static int spotify_ent_cmp(const void *a, const void *b) {
+	const struct spotify_file_ent *ea = a, *eb = b;
+	if (eb->mt > ea->mt) return 1;
+	if (eb->mt < ea->mt) return -1;
+	return 0;
+}
+
+static void spotify_art_cells_seed(struct zt_server *server) {
+	uint32_t now = now_ms();
+	for (int i = 0; i < SPOTIFY_MAX_CELLS; i++) {
+		struct wp81_cell *c = &server->mr_cells[i];
+		c->front = server->spotify_n > 0 ? (i % server->spotify_n) : -(1 + (i % PEOPLE_SHADES));
+		c->back = server->spotify_n > 1 ? ((i + 1) % server->spotify_n) : c->front;
+		c->flip = 0.0f;
+		c->slide = 0.0f;
+		c->axis_y = (i % 2) == 0;
+		c->is_slide = (i % 3) == 0;
+		c->pending_swap = false;
+		c->next_ms = now + 4500 + (uint32_t)(i * 1900);
+	}
+	server->mr_next_swap_ms = now + 4500;
+}
+
+static void spotify_art_load_cache(struct zt_server *server) {
+	char dir[320];
+	spotify_cache_dir(dir, sizeof(dir));
+	mkdir(dir, 0755);
+	for (int i = 0; i < server->spotify_n; i++) {
+		wp81_layer_free(server, &server->spotify_art[i]);
+	}
+	server->spotify_n = 0;
+	server->spotify_loaded = true;
+	int newest_idx = 0;
+	int64_t newest_mt = -1;
+	/* Load persisted spotify-state first so saved hash is prioritized */
+	for (int i = 0; i < server->n_tiles; i++) {
+		if (server->tiles[i].kind == TK_SPOTIFY) {
+			wp81_spotify_state_load(server, &server->tiles[i]);
+			break;
+		}
+	}
+	struct spotify_file_ent ents[64];
+	int n_ents = 0;
+	DIR *d = opendir(dir);
+	if (d) {
+		struct dirent *e;
+		while ((e = readdir(d)) && n_ents < 64) {
+			if (e->d_name[0] == '.' || strstr(e->d_name, ".tmp")) continue;
+			char path[512];
+			snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+			struct stat st;
+			if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 128 || st.st_size > (8 << 20)) {
+				continue;
+			}
+			snprintf(ents[n_ents].name, sizeof(ents[n_ents].name), "%s", e->d_name);
+			ents[n_ents].mt = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+			n_ents++;
+		}
+		closedir(d);
+	}
+	qsort(ents, (size_t)n_ents, sizeof(ents[0]), spotify_ent_cmp);
+	int saved_idx = -1;
+	for (int k = 0; k < n_ents && server->spotify_n < SPOTIFY_MAX_ART; k++) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/%s", dir, ents[k].name);
+		uint64_t h = strtoull(ents[k].name, NULL, 16);
+		struct zt_layer *l = &server->spotify_art[server->spotify_n];
+		wp81_upload_image_native(server, l, path);
+		if (l->tex) {
+			if (ents[k].mt > newest_mt) {
+				newest_mt = ents[k].mt;
+				newest_idx = server->spotify_n;
+			}
+			if (server->spotify_saved_hash && h == server->spotify_saved_hash) {
+				saved_idx = server->spotify_n;
+			}
+			server->spotify_art_hash[server->spotify_n] = h;
+			server->spotify_art_lru[server->spotify_n] = ++server->spotify_art_tick;
+			server->spotify_art_path[server->spotify_n][0] = 0;
+			server->spotify_art_size[server->spotify_n] = 0;
+			server->spotify_art_mtime_ns[server->spotify_n] = 0;
+			server->spotify_n++;
+		}
+	}
+	spotify_art_cells_seed(server);
+	if (server->spotify_n > 0) {
+		int pick = saved_idx >= 0 ? saved_idx : newest_idx;
+		server->mr_cells[0].front = pick;
+		server->mr_cells[0].back = pick;
+		server->spotify_saved_hash = server->spotify_art_hash[pick];
+	}
+}
+
+struct spotify_art_job {
+	char src_path[256];
+	int64_t size;
+	int64_t mtime_ns;
+	int pipe_wr;
+};
+
+struct spotify_art_result {
+	uint64_t hash;
+	char src_path[256];
+	int64_t size;
+	int64_t mtime_ns;
+	int w, h;
+	unsigned char *rgba;
+};
+
+static int spotify_lru_slot(struct zt_server *server) {
+	if (server->spotify_n < SPOTIFY_MAX_ART) {
+		return server->spotify_n++;
+	}
+	int oldest = 0;
+	uint64_t best = server->spotify_art_lru[0];
+	for (int i = 1; i < SPOTIFY_MAX_ART; i++) {
+		if (server->spotify_art_lru[i] < best) {
+			best = server->spotify_art_lru[i];
+			oldest = i;
+		}
+	}
+	return oldest;
+}
+
+static void spotify_show_slot(struct zt_server *server, int slot, uint64_t h) {
+	server->spotify_art_lru[slot] = ++server->spotify_art_tick;
+	server->spotify_saved_hash = h;
+	for (int c = 0; c < SPOTIFY_MAX_CELLS; c++) {
+		if (server->mr_cells[c].front < 0 || c == 0) {
+			server->mr_cells[c].front = slot;
+			server->mr_cells[c].back = slot;
+			server->mr_cells[c].flip = 0.0f;
+			server->mr_cells[c].slide = 0.0f;
+			server->mr_cells[c].pending_swap = false;
+		}
+	}
+}
+
+static void *spotify_art_worker(void *arg) {
+	struct spotify_art_job *job = arg;
+	FILE *f = fopen(job->src_path, "rb");
+	if (!f) { free(job); return NULL; }
+	unsigned char *buf = malloc((size_t)job->size);
+	if (!buf || fread(buf, 1, (size_t)job->size, f) != (size_t)job->size) {
+		fclose(f); free(buf); free(job); return NULL;
+	}
+	fclose(f);
+	uint64_t h = wp81_fnv1a(buf, (size_t)job->size);
+	char dir[320], dst[384], tmp[400];
+	spotify_cache_dir(dir, sizeof(dir));
+	mkdir(dir, 0755);
+	snprintf(dst, sizeof(dst), "%s/%016llx.jpg", dir, (unsigned long long)h);
+	struct stat dst_st;
+	if (stat(dst, &dst_st) != 0) {
+		snprintf(tmp, sizeof(tmp), "%s.tmp.%lu", dst, (unsigned long)pthread_self());
+		FILE *out = fopen(tmp, "wb");
+		if (out) {
+			fwrite(buf, 1, (size_t)job->size, out);
+			fclose(out);
+			rename(tmp, dst);
+		}
+	}
+	free(buf);
+	int nw = 0, nh = 0;
+	unsigned char *rgba = wp81_decode_image_rgba(job->src_path, &nw, &nh);
+	if (rgba && nw > 0 && nh > 0) {
+		struct spotify_art_result *res = calloc(1, sizeof(*res));
+		if (res) {
+			res->hash = h;
+			snprintf(res->src_path, sizeof(res->src_path), "%s", job->src_path);
+			res->size = job->size;
+			res->mtime_ns = job->mtime_ns;
+			res->w = nw;
+			res->h = nh;
+			res->rgba = rgba;
+			if (write(job->pipe_wr, &res, sizeof(res)) != (ssize_t)sizeof(res)) {
+				free(res->rgba);
+				free(res);
+			}
+		} else {
+			free(rgba);
+		}
+	} else {
+		free(rgba);
+	}
+	free(job);
+	return NULL;
+}
+
+static int spotify_art_pipe_readable(int fd, uint32_t mask, void *data) {
+	struct zt_server *server = data;
+	(void)mask;
+	struct spotify_art_result *res = NULL;
+	while (read(fd, &res, sizeof(res)) == (ssize_t)sizeof(res)) {
+		if (!res) continue;
+		int hit = -1;
+		for (int i = 0; i < server->spotify_n; i++) {
+			if (server->spotify_art_hash[i] == res->hash && server->spotify_art[i].tex) {
+				hit = i;
+				break;
+			}
+		}
+		if (hit >= 0) {
+			snprintf(server->spotify_art_path[hit], sizeof(server->spotify_art_path[hit]), "%s", res->src_path);
+			server->spotify_art_size[hit] = res->size;
+			server->spotify_art_mtime_ns[hit] = res->mtime_ns;
+			spotify_show_slot(server, hit, res->hash);
+			free(res->rgba);
+			free(res);
+			damage(server);
+			continue;
+		}
+		int slot = spotify_lru_slot(server);
+		wp81_layer_free(server, &server->spotify_art[slot]);
+		wp81_gl_upload_rgba(server, &server->spotify_art[slot], res->rgba, res->w, res->h);
+		free(res->rgba);
+		server->spotify_art_hash[slot] = res->hash;
+		snprintf(server->spotify_art_path[slot], sizeof(server->spotify_art_path[slot]), "%s", res->src_path);
+		server->spotify_art_size[slot] = res->size;
+		server->spotify_art_mtime_ns[slot] = res->mtime_ns;
+		if (server->spotify_art[slot].tex) {
+			spotify_show_slot(server, slot, res->hash);
+		}
+		free(res);
+		damage(server);
+	}
+	return 0;
+}
+
+static void spotify_art_start_pipe(struct zt_server *server) {
+	int fds[2];
+	if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) < 0) {
+		server->spotify_art_pipe_rd = server->spotify_art_pipe_wr = -1;
+		return;
+	}
+	server->spotify_art_pipe_rd = fds[0];
+	server->spotify_art_pipe_wr = fds[1];
+	server->spotify_art_src = wl_event_loop_add_fd(server->loop, fds[0], WL_EVENT_READABLE,
+		spotify_art_pipe_readable, server);
+}
+
+static void spotify_art_ingest(struct zt_server *server, const char *raw_path) {
+	if (!raw_path || !raw_path[0]) {
+		return;
+	}
+	/* Strip optional file:// URI prefix; ignore remote HTTP URLs (bridge fetches to tmpfs) */
+	const char *src_path = raw_path;
+	if (!strncmp(src_path, "file://", 7)) {
+		src_path += 7;
+	} else if (!strncmp(src_path, "http://", 7) || !strncmp(src_path, "https://", 8)) {
+		return;
+	}
+	if (!server->spotify_loaded && server->width > 0) {
+		spotify_art_load_cache(server);
+	}
+	struct stat st;
+	if (stat(src_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 128 || st.st_size > (4 << 20)) {
+		return;
+	}
+	int64_t mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+	/* 0ms in-memory GPU LRU fast-path (no file read, no decode, no GL upload) */
+	for (int i = 0; i < server->spotify_n; i++) {
+		if (server->spotify_art[i].tex && server->spotify_art_path[i][0] &&
+				server->spotify_art_size[i] == (int64_t)st.st_size &&
+				server->spotify_art_mtime_ns[i] == mtime_ns &&
+				!strcmp(server->spotify_art_path[i], src_path)) {
+			spotify_show_slot(server, i, server->spotify_art_hash[i]);
+			return;
+		}
+	}
+	if (server->width <= 0) {
+		return;
+	}
+	if (server->spotify_art_pipe_wr >= 0) {
+		struct spotify_art_job *job = calloc(1, sizeof(*job));
+		if (job) {
+			snprintf(job->src_path, sizeof(job->src_path), "%s", src_path);
+			job->size = (int64_t)st.st_size;
+			job->mtime_ns = mtime_ns;
+			job->pipe_wr = server->spotify_art_pipe_wr;
+			pthread_t th;
+			pthread_attr_t attr;
+			pthread_attr_init(&attr);
+			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			if (pthread_create(&th, &attr, spotify_art_worker, job) != 0) {
+				free(job);
+			}
+			pthread_attr_destroy(&attr);
+			return;
+		}
+	}
+}
+
+/* ---- Weather vector glyph helper (ported 1:1 from rosy ztmetro) ------------ */
+
+static void draw_wp_cloud_path(cairo_t *cr, double cx, double cy, double s) {
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx - s * 0.22, cy + s * 0.12, s * 0.20, M_PI * 0.5, M_PI * 1.65);
+	cairo_arc(cr, cx + s * 0.02, cy - s * 0.06, s * 0.26, M_PI * 1.05, M_PI * 1.95);
+	cairo_arc(cr, cx + s * 0.26, cy + s * 0.14, s * 0.18, M_PI * 1.4, M_PI * 0.5);
+	cairo_close_path(cr);
+}
+
+static void draw_wp_weather_glyph(cairo_t *cr, const char *icon, double cx, double cy, double s) {
+	if (!icon) icon = "cloud";
+	cairo_save(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	if (!strcmp(icon, "sun")) {
+		double r = s * 0.22;
+		cairo_arc(cr, cx, cy, r, 0, 2 * M_PI);
+		cairo_fill(cr);
+		cairo_set_line_width(cr, fmax(1.8, s * 0.065));
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		for (int k = 0; k < 8; k++) {
+			double ang = k * M_PI / 4.0;
+			cairo_move_to(cr, cx + cos(ang) * (r + s * 0.10), cy + sin(ang) * (r + s * 0.10));
+			cairo_line_to(cr, cx + cos(ang) * (s * 0.45), cy + sin(ang) * (s * 0.45));
+		}
+		cairo_stroke(cr);
+	} else if (!strcmp(icon, "moon")) {
+		cairo_arc(cr, cx, cy, s * 0.34, 0.35 * M_PI, 1.85 * M_PI);
+		cairo_arc_negative(cr, cx + s * 0.16, cy - s * 0.10, s * 0.27, 1.75 * M_PI, 0.45 * M_PI);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+	} else if (!strcmp(icon, "partly")) {
+		double sx = cx + s * 0.18, sy = cy - s * 0.16, sr = s * 0.15;
+		cairo_arc(cr, sx, sy, sr, 0, 2 * M_PI);
+		cairo_fill(cr);
+		cairo_set_line_width(cr, fmax(1.4, s * 0.05));
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		for (int k = 0; k < 6; k++) {
+			double ang = -M_PI * 0.85 + k * (M_PI * 0.30);
+			cairo_move_to(cr, sx + cos(ang) * (sr + s * 0.06), sy + sin(ang) * (sr + s * 0.06));
+			cairo_line_to(cr, sx + cos(ang) * (sr + s * 0.14), sy + sin(ang) * (sr + s * 0.14));
+		}
+		cairo_stroke(cr);
+		draw_wp_cloud_path(cr, cx - s * 0.06, cy + s * 0.08, s * 0.86);
+		cairo_fill(cr);
+	} else if (!strcmp(icon, "rain")) {
+		draw_wp_cloud_path(cr, cx, cy - s * 0.08, s * 0.90);
+		cairo_fill(cr);
+		cairo_set_line_width(cr, fmax(1.6, s * 0.06));
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		for (int k = -1; k <= 1; k++) {
+			double rx = cx + k * s * 0.18;
+			cairo_move_to(cr, rx, cy + s * 0.24);
+			cairo_line_to(cr, rx - s * 0.08, cy + s * 0.42);
+		}
+		cairo_stroke(cr);
+	} else if (!strcmp(icon, "storm")) {
+		draw_wp_cloud_path(cr, cx, cy - s * 0.10, s * 0.88);
+		cairo_fill(cr);
+		cairo_move_to(cr, cx + s * 0.04, cy + s * 0.16);
+		cairo_line_to(cr, cx - s * 0.08, cy + s * 0.32);
+		cairo_line_to(cr, cx + s * 0.02, cy + s * 0.32);
+		cairo_line_to(cr, cx - s * 0.06, cy + s * 0.48);
+		cairo_line_to(cr, cx + s * 0.12, cy + s * 0.28);
+		cairo_line_to(cr, cx + s * 0.01, cy + s * 0.28);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+	} else if (!strcmp(icon, "snow")) {
+		draw_wp_cloud_path(cr, cx, cy - s * 0.08, s * 0.88);
+		cairo_fill(cr);
+		for (int k = -1; k <= 1; k++) {
+			cairo_arc(cr, cx + k * s * 0.18, cy + s * 0.32 + (k == 0 ? s * 0.06 : 0), fmax(1.8, s * 0.055), 0, 2 * M_PI);
+			cairo_fill(cr);
+		}
+	} else if (!strcmp(icon, "fog")) {
+		draw_wp_cloud_path(cr, cx, cy - s * 0.12, s * 0.84);
+		cairo_fill(cr);
+		cairo_set_line_width(cr, fmax(1.6, s * 0.055));
+		for (int k = 0; k < 2; k++) {
+			double fy = cy + s * 0.25 + k * s * 0.13;
+			cairo_move_to(cr, cx - s * 0.28, fy);
+			cairo_line_to(cr, cx + s * 0.28, fy);
+		}
+		cairo_stroke(cr);
+	} else {
+		draw_wp_cloud_path(cr, cx, cy + s * 0.02, s * 0.94);
+		cairo_fill(cr);
+	}
+	cairo_restore(cr);
+}
+
+/* Crisp bottom-left WP 8.1 overlay label (for People / Spotify / Gallery). */
+static void draw_tile_label_overlay(struct zt_server *server, struct tile *t) {
+	if (t->size == TILE_SMALL) {
+		wp81_layer_free(server, &t->label_layer);
+		return;
+	}
+	cairo_t *cr;
+	struct zt_buffer *buf = zt_buffer_create(server, t->w, 34, &cr);
+	if (t->kind == TK_PEOPLE) {
+		/* subtle dark scrim so label reads cleanly over bright contact photos */
+		cairo_pattern_t *pat = cairo_pattern_create_linear(0, 0, 0, 34);
+		cairo_pattern_add_color_stop_rgba(pat, 0, 0, 0, 0, 0.0);
+		cairo_pattern_add_color_stop_rgba(pat, 1, 0, 0, 0, 0.48);
+		cairo_set_source(cr, pat);
+		cairo_paint(cr);
+		cairo_pattern_destroy(pat);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, 11, t->w - 16, 0, false);
+	} else if (t->kind == TK_SPOTIFY) {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		double ix = 8, iy = 18;
+		draw_glyph(server, cr, t->icon, t->label, ix + 8, iy, 16);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 30, 11, t->w - 40, 0, false);
+	} else {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, 11, t->w - 16, 0, false);
+	}
+	zt_buffer_show(server, &t->label_layer, buf, cr, t->w, 34);
+}
+
+static void draw_tile_mr_overlay(struct zt_server *server, struct tile *t) {
+	if (t->kind != TK_SPOTIFY || t->size == TILE_SMALL || !t->mr_track[0]) {
+		wp81_layer_free(server, &t->media_layer);
+		return;
+	}
+	double h = t->size == TILE_WIDE ? 64.0 : 54.0;
+	cairo_t *cr;
+	struct zt_buffer *buf = zt_buffer_create(server, t->w, h, &cr);
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.62);
+	cairo_paint(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	double tsize = t->size == TILE_WIDE ? 18.0 : 14.5;
+	double asize = t->size == TILE_WIDE ? 13.0 : 11.5;
+	draw_text(cr, t->mr_track, FONT_SEMILIGHT, tsize, 10, 6, t->w - 36, 0, false);
+	if (t->mr_artist[0]) {
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+		draw_text(cr, t->mr_artist, FONT_REGULAR, asize, 10, 6 + tsize + 5, t->w - 20, 0, false);
+	}
+	/* tiny play/pause mark top right of overlay */
+	cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+	double s = 12, x = t->w - 20, y = 10;
+	if (t->mr_playing) {
+		cairo_move_to(cr, x + s * 0.15, y);
+		cairo_line_to(cr, x + s * 0.15, y + s);
+		cairo_line_to(cr, x + s, y + s * 0.5);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+	} else {
+		cairo_rectangle(cr, x + s * 0.12, y, s * 0.28, s);
+		cairo_rectangle(cr, x + s * 0.62, y, s * 0.28, s);
+		cairo_fill(cr);
+	}
+	zt_buffer_show(server, &t->media_layer, buf, cr, t->w, h);
+}
+
+static void draw_tile_paint_bg(struct zt_server *server, cairo_t *cr, const struct tile *t) {
+	if (t->kind == TK_DROIDLOOM) {
+		if (droidloom_is_enabled()) {
+			set_rgb(cr, t->color);
+		} else {
+			cairo_set_source_rgb(cr, 0x2b / 255.0, 0x2b / 255.0, 0x2b / 255.0);
+		}
+		cairo_paint(cr);
+		return;
+	}
 	if (server->wall_h > 0) {
-		/* a window onto Start's photo (wall_under), darkened a little */
 		cairo_set_source_rgba(cr, 0, 0, 0, WALL_TINT);
 	} else {
 		set_rgb(cr, t->color);
 	}
 	cairo_paint(cr);
+}
+
+static void draw_tile_wp81_front(struct zt_server *server, cairo_t *cr, struct tile *t) {
 	cairo_set_source_rgb(cr, 1, 1, 1);
-	/* a glyph made from an icon fills its box to the edge: a little smaller */
+	time_t now_t = time(NULL);
+	struct tm tm;
+	localtime_r(&now_t, &tm);
+
+	if (t->kind == TK_ALARMS) {
+		/* 3 exact WP 8.1 Alarms Live Tile states (front-only, never flips):
+		 *  1. No active alarms: no badge, bottom-left "Alarms"
+		 *  2. Active > 24h away: top-right "On", bottom-left "Alarms"
+		 *  3. Active <= 24h away: top-right "On", bottom-left next time (e.g. "7:34 PM") */
+		bool is_on = (t->live && strcasecmp(t->live_badge, "On") == 0);
+		const char *label = (t->live && t->live_title[0]) ? t->live_title : "Alarms";
+		if (t->size == TILE_SMALL) {
+			draw_twin_bell_icon(cr, t->w * 0.5, t->h * 0.5, t->h * 0.58);
+			if (is_on) {
+				cairo_arc(cr, t->w - 10, 10, 3.5, 0, 2 * M_PI);
+				cairo_fill(cr);
+			}
+			return;
+		}
+		draw_twin_bell_icon(cr, t->w * 0.5, t->h * 0.495, t->h * 0.415);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		if (is_on) {
+			const char *on_txt = "On";
+			const char *on_font = "Segoe UI, Selawik, Open Sans, sans-serif Bold";
+			double os = t->h * 0.165;
+			draw_text(cr, on_txt, on_font, os,
+				t->w * (1.0 - 0.068) - text_width(on_txt, on_font, os),
+				t->h * 0.015, 0, 0, false);
+		}
+		draw_text(cr, label, FONT_SEMIBOLD, t->h * 0.114,
+			t->w * 0.072, t->h * 0.788, t->w * 0.856, 0, false);
+		return;
+	}
+
+	if (t->kind == TK_CLOCK) {
+		t->clock_min = tm.tm_min;
+		char hm[16], sub[64];
+		snprintf(hm, sizeof(hm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+		if (t->live && t->live_sub[0]) {
+			snprintf(sub, sizeof(sub), "%s", t->live_sub);
+		} else {
+			strftime(sub, sizeof(sub), "%a, %b %d", &tm);
+		}
+		bool alarm_on = wp81_has_active_alarm(t);
+		if (t->size == TILE_SMALL) {
+			draw_text(cr, hm, FONT_SEMILIGHT, 18, 0, t->h * 0.34, t->w, 0, true);
+			if (alarm_on) {
+				cairo_arc(cr, t->w - 11, 11, 4.0, 0, 2 * M_PI);
+				cairo_fill(cr);
+			}
+			return;
+		}
+		double hms = t->size == TILE_WIDE ? 48.0 : 34.0;
+		draw_text(cr, hm, FONT_LIGHT, hms, 10, t->size == TILE_WIDE ? 8 : 14, t->w - 20, 0, false);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.86);
+		draw_text(cr, sub, FONT_REGULAR, t->size == TILE_WIDE ? 14 : 12,
+			11, (t->size == TILE_WIDE ? 8 : 14) + hms + 6, t->w - 22, 0, false);
+		if (alarm_on) {
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			cairo_arc(cr, t->w - 16, 16, 5.0, 0, 2 * M_PI);
+			cairo_fill(cr);
+		}
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		return;
+	}
+
+	if (t->kind == TK_CALENDAR) {
+		t->cal_day = tm.tm_mday;
+		char day[8], wk[32], mon[32];
+		snprintf(day, sizeof(day), "%d", tm.tm_mday);
+		if (t->live && t->live_sub[0]) {
+			snprintf(wk, sizeof(wk), "%s", t->live_sub);
+		} else {
+			strftime(wk, sizeof(wk), "%A", &tm);
+		}
+		strftime(mon, sizeof(mon), "%B %Y", &tm);
+		if (t->size == TILE_SMALL) {
+			/* WP 8.1 small Calendar: crisp calendar frame with live day number */
+			double bw = t->w * 0.58, bh = t->h * 0.56;
+			double bx = (t->w - bw) / 2.0, by = (t->h - bh) / 2.0 + 1;
+			cairo_set_line_width(cr, 1.8);
+			cairo_rectangle(cr, bx, by, bw, bh);
+			cairo_stroke(cr);
+			cairo_rectangle(cr, bx, by, bw, bh * 0.22);
+			cairo_fill(cr);
+			draw_text(cr, day, FONT_SEMILIGHT, bh * 0.52, bx, by + bh * 0.20, bw, bh * 0.78, true);
+			return;
+		}
+		bool has_event = t->live && t->live_lines[0][0] &&
+			strcasestr(t->live_lines[0], "no upcoming") == NULL &&
+			strcasestr(t->live_lines[0], "no events") == NULL;
+		if (t->size == TILE_WIDE) {
+			/* WP 8.1 wide Calendar: upcoming event left, weekday + large day right */
+			double rcol = 86;
+			double lw = t->w - rcol - 22;
+			if (has_event) {
+				draw_text(cr, t->live_lines[0], FONT_SEMIBOLD, 16, 10, 12, lw, 0, false);
+				if (t->live_lines[1][0]) {
+					cairo_set_source_rgba(cr, 1, 1, 1, 0.88);
+					draw_text(cr, t->live_lines[1], FONT_REGULAR, 13, 10, 36, lw, 0, false);
+				}
+				if (t->live_lines[2][0]) {
+					cairo_set_source_rgba(cr, 1, 1, 1, 0.75);
+					draw_text(cr, t->live_lines[2], FONT_REGULAR, 12, 10, 56, lw, 0, false);
+				}
+			} else {
+				cairo_set_source_rgba(cr, 1, 1, 1, 0.90);
+				draw_text(cr, "no upcoming events", FONT_SEMILIGHT, 14.5, 10, 14, lw, 0, false);
+				cairo_set_source_rgba(cr, 1, 1, 1, 0.68);
+				draw_text(cr, t->live_extra[0][0] ? t->live_extra[0] : mon, FONT_REGULAR, 12.5, 10, 38, lw, 0, false);
+			}
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			double dw = text_width(wk, FONT_REGULAR, 13);
+			draw_text(cr, wk, FONT_REGULAR, 13, t->w - 10 - dw, 10, 0, 0, false);
+			double ds = 50.0;
+			double dnw = text_width(day, FONT_LIGHT, ds);
+			draw_text(cr, day, FONT_LIGHT, ds, t->w - 10 - dnw, 24, 0, 0, false);
+		} else {
+			/* Medium Calendar: weekday + big day, event teaser beneath */
+			double ds = 40.0;
+			draw_text(cr, day, FONT_LIGHT, ds, 10, 6, t->w - 20, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+			draw_text(cr, wk, FONT_REGULAR, 12, 11, 50, t->w - 22, 0, false);
+			if (has_event) {
+				cairo_set_source_rgb(cr, 1, 1, 1);
+				draw_text(cr, t->live_lines[0], FONT_REGULAR, 12, 10, 68, t->w - 20, 0, false);
+			}
+		}
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		return;
+	}
+
+	if (t->kind == TK_WEATHER && t->live && t->live_value[0]) {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		if (t->size == TILE_SMALL) {
+			draw_wp_weather_glyph(cr, t->live_icon, t->w * 0.5, t->h * 0.36, t->h * 0.38);
+			draw_text(cr, t->live_value, FONT_SEMILIGHT, 18, 0, t->h * 0.60, t->w, 0, true);
+		} else if (t->size == TILE_MEDIUM) {
+			draw_wp_weather_glyph(cr, t->live_icon, 32, 34, 38);
+			double tw = text_width(t->live_value, FONT_LIGHT, 38);
+			draw_text(cr, t->live_value, FONT_LIGHT, 38, t->w - 10 - tw, 6, 0, 0, false);
+			draw_text(cr, t->live_lines[0], FONT_REGULAR, 13.5, 10, 62, t->w - 20, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.84);
+			draw_text(cr, t->live_sub, FONT_REGULAR, 12.5, 10, 81, t->w - 20, 0, false);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			draw_text(cr, t->live_title[0] ? t->live_title : t->label, FONT_REGULAR, 13, 10, t->h - 23, t->w - 20, 0, false);
+		} else {
+			draw_wp_weather_glyph(cr, t->live_icon, 36, t->h * 0.44, 46);
+			double temp_w = t->w * 0.55 - 64.0;
+			draw_text(cr, t->live_value, FONT_LIGHT, 42, 62, t->h * 0.16, temp_w, 0, false);
+			double rx = t->w * 0.55, rw = t->w - rx - 8.0;
+			draw_text(cr, t->live_title[0] ? t->live_title : t->label, FONT_SEMILIGHT, 16, rx, 12, rw, 0, false);
+			draw_text(cr, t->live_lines[0], FONT_REGULAR, 12.5, rx, 36, rw, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+			draw_text(cr, t->live_sub, FONT_REGULAR, 12, rx, 54, rw, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.72);
+			draw_text(cr, t->live_lines[1], FONT_REGULAR, 10.5, rx, 73, rw, 0, false);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			draw_text(cr, t->label, FONT_REGULAR, 13, 10, t->h - 23, t->w - 20, 0, false);
+		}
+		return;
+	}
+
+	if (t->kind == TK_DROIDLOOM) {
+		bool on = droidloom_is_enabled();
+		const char *st = on ? "ON" : "OFF";
+		cairo_set_source_rgba(cr, 1, 1, 1, on ? 1.0 : 0.72);
+		if (t->size == TILE_SMALL) {
+			double fs = 22.0;
+			double tw = text_width(st, FONT_LIGHT, fs);
+			draw_text(cr, st, FONT_LIGHT, fs, (t->w - tw) / 2.0, (t->h - fs) / 2.0 - 2.0, 0, 0, false);
+			return;
+		}
+		double fs = t->size == TILE_WIDE ? 46.0 : 38.0;
+		double tw = text_width(st, FONT_LIGHT, fs);
+		draw_text(cr, st, FONT_LIGHT, fs, (t->w - tw) / 2.0, t->h * 0.42 - fs / 2.0, 0, 0, false);
+		cairo_set_source_rgba(cr, 1, 1, 1, on ? 1.0 : 0.78);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		return;
+	}
+
+	if (t->kind == TK_WHATSAPP) {
+		/* Strict WP 8.1 Iconic count-only tile for WhatsApp / Karere (no text preview or scrolling) */
+		int cnt = tile_effective_count(t);
+		double k = t->icon[0] == '@' ? 0.86 : 1.0;
+		if (t->size == TILE_SMALL) {
+			draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h / 2, t->h * 0.54 * k);
+			if (cnt > 0) {
+				char cs[16];
+				snprintf(cs, sizeof(cs), "%d", cnt);
+				draw_text(cr, cs, FONT_LIGHT, 16, t->w - 6 - text_width(cs, FONT_LIGHT, 16), 2, 0, 0, false);
+			}
+			return;
+		}
+		draw_glyph(server, cr, t->icon, t->label, t->w * 0.50, t->h * 0.44, t->h * 0.46 * k);
+		if (cnt > 0) {
+			char cs[16];
+			snprintf(cs, sizeof(cs), "%d", cnt);
+			double fs = t->size == TILE_WIDE ? 38.0 : 28.0;
+			draw_text(cr, cs, FONT_LIGHT, fs, t->w - 10 - text_width(cs, FONT_LIGHT, fs), 6, 0, 0, false);
+		}
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		return;
+	}
+
+	if (t->kind == TK_DISCORD_COUNT) {
+		int cnt = tile_effective_count(t);
+		double k = t->icon[0] == '@' ? 0.86 : 1.0;
+		if (t->size == TILE_SMALL) {
+			draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h / 2, t->h * 0.54 * k);
+			if (cnt > 0) {
+				char cs[16];
+				snprintf(cs, sizeof(cs), "%d", cnt);
+				draw_text(cr, cs, FONT_LIGHT, 16, t->w - 6 - text_width(cs, FONT_LIGHT, 16), 2, 0, 0, false);
+			}
+			return;
+		}
+		/* Strict WP 8.1 Iconic count-only: keep glyph centered with or without count */
+		draw_glyph(server, cr, t->icon, t->label, t->w * 0.50, t->h * 0.44, t->h * 0.46 * k);
+		if (cnt > 0) {
+			char cs[16];
+			snprintf(cs, sizeof(cs), "%d", cnt);
+			double fs = t->size == TILE_WIDE ? 38.0 : 28.0;
+			draw_text(cr, cs, FONT_LIGHT, fs, t->w - 10 - text_width(cs, FONT_LIGHT, fs), 6, 0, 0, false);
+		}
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		return;
+	}
+
+	/* Standard / Generic WP 8.1 Iconic tile */
 	double k = t->icon[0] == '@' ? 0.86 : 1.0;
+	int cnt = tile_effective_count(t);
 	if (t->size == TILE_SMALL) {
 		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h / 2, t->h * 0.56 * k);
 	} else {
-		/* icon slightly above centre, label at the bottom left */
 		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h * 0.44, t->h * 0.46 * k);
 		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
 	}
 	if (g_wd_badge && wd_command(t->command)) {
-		/* Waydroid not up yet, or failed: that, in the corner, over any count */
 		tile_badge(cr, t, g_wd_badge == WD_BADGE_FAIL ? "warning" : "hourglass");
-	} else if (t->live && t->live_count > 0) {
-		/* the count, top right, as a Flip tile's front has it */
+	} else if (cnt > 0) {
 		char count[16];
-		snprintf(count, sizeof(count), "%d", t->live_count);
+		snprintf(count, sizeof(count), "%d", cnt);
+		double fs = t->size == TILE_SMALL ? 16 : (t->size == TILE_WIDE ? 34 : 26);
 		cairo_set_source_rgb(cr, 1, 1, 1);
-		draw_text(cr, count, FONT_LIGHT, t->size == TILE_SMALL ? 16 : 22,
-			t->w - 8 - text_width(count, FONT_LIGHT, t->size == TILE_SMALL ? 16 : 22), 4, 0, 0, false);
+		draw_text(cr, count, FONT_LIGHT, fs,
+			t->w - 8 - text_width(count, FONT_LIGHT, fs), t->size == TILE_SMALL ? 3 : 4, 0, 0, false);
 	} else if (t->live && t->live_badge[0]) {
 		tile_badge(cr, t, t->live_badge);
 	}
 	if (t->live && t->live_progress >= 0) {
 		tile_progress(cr, t->w, t->h, t->live_progress, shell_light(server));
 	}
+}
+
+static void draw_tile(struct zt_server *server, int i) {
+	struct tile *t = &server->tiles[i];
+	t->kind = tile_classify(t);
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
+	draw_tile_paint_bg(server, cr, t);
+	draw_tile_wp81_front(server, cr, t);
 	zt_buffer_show(server, &t->layer, buffer, cr, t->w, t->h);
+	if (t->kind == TK_PEOPLE || t->kind == TK_SPOTIFY) {
+		draw_tile_label_overlay(server, t);
+	}
+	if (t->kind == TK_SPOTIFY) {
+		draw_tile_mr_overlay(server, t);
+	}
 }
 
 /* ---- live tiles: tile signals ---------------------------------------------------
@@ -6085,9 +7994,30 @@ static void command_key(const char *command, char *out, size_t size) {
 	const char *base = strrchr(word, '/');
 	base = base ? base + 1 : word;
 	const char *after = command + strcspn(command, " \t");
-	if (!strcmp(base, "ztos-android") && sscanf(after, " launch %159s", pkg) == 1) {
+	if ((!strcmp(base, "ztos-android") || !strcmp(base, "droidloomctl")) &&
+			sscanf(after, " launch %159s", pkg) == 1) {
 		snprintf(out, size, "%s", pkg);	/* the package is the app */
 		return;
+	}
+	if (!strcmp(base, "flatpak")) {
+		const char *p = after;
+		while (*p == ' ' || *p == '\t') p++;
+		if (!strncmp(p, "run", 3) && (p[3] == ' ' || p[3] == '\t')) {
+			p += 3;
+			while (*p) {
+				while (*p == ' ' || *p == '\t') p++;
+				if (*p == '-') {
+					while (*p && *p != ' ' && *p != '\t') p++;
+					continue;
+				}
+				if (*p) {
+					size_t j = 0;
+					while (*p && *p != ' ' && *p != '\t' && j + 1 < size) out[j++] = *p++;
+					out[j] = 0;
+					return;
+				}
+			}
+		}
 	}
 	snprintf(out, size, "%s", base);
 }
@@ -6096,19 +8026,36 @@ static void tile_key(const struct tile *t, char *out, size_t size) {
 	command_key(t->command, out, size);
 }
 
-/* the tile a signal's key is for: the same name, else one that holds the
- * other's (a player called "spotify" for com.spotify.music) */
+/* the tile a signal's key is for: the same name, normalized Droidloom MPRIS
+ * suffix (droidloom_com_spotify_music -> com.spotify.music), else substring */
 static int tile_for_key(struct zt_server *server, const char *key) {
 	if (!key[0]) {
 		return -1;
+	}
+	char norm[160];
+	if (!strncmp(key, "droidloom_", 10) && key[10]) {
+		size_t j = 0;
+		for (const char *c = key + 10; *c && j + 1 < sizeof(norm); c++) {
+			norm[j++] = (*c == '_') ? '.' : *c;
+		}
+		norm[j] = 0;
+	} else {
+		snprintf(norm, sizeof(norm), "%s", key);
 	}
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < server->n_tiles; i++) {
 			char own[128];
 			tile_key(&server->tiles[i], own, sizeof(own));
-			if (pass == 0 ? strcasecmp(own, key) == 0 :
-					(strlen(key) >= 4 && strcasestr(own, key)) ||
-					(strlen(own) >= 4 && strcasestr(key, own))) {
+			if (pass == 0 ? (strcasecmp(own, norm) == 0 || strcasecmp(own, key) == 0) :
+					(strlen(norm) >= 4 && strcasestr(own, norm)) ||
+					(strlen(own) >= 4 && strcasestr(norm, own))) {
+				return i;
+			}
+		}
+	}
+	if (strcasestr(norm, "riff") || strcasestr(norm, "spotify")) {
+		for (int i = 0; i < server->n_tiles; i++) {
+			if (server->tiles[i].kind == TK_SPOTIFY) {
 				return i;
 			}
 		}
@@ -6125,17 +8072,153 @@ static bool retro_on(struct zt_server *server);
 
 static void draw_tile_back(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
+	t->kind = tile_classify(t);
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
-	if (server->wall_h > 0) {
-		cairo_set_source_rgba(cr, 0, 0, 0, WALL_TINT);
-	} else {
-		set_rgb(cr, t->color);
-	}
-	cairo_paint(cr);
+	draw_tile_paint_bg(server, cr, t);
 	t->back_x = 8;
 	t->back_y = 8;
 	t->back_w = t->w - 16;
+	for (int k = 0; k < 3; k++) {
+		t->sweep_w[k] = 0;
+	}
+
+	/* Specialized WP 8.1 back faces */
+	if (t->kind == TK_CLOCK) {
+		bool alarm_on = wp81_has_active_alarm(t);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		if (alarm_on) {
+			draw_text(cr, "next alarm", FONT_REGULAR, 11.5, 10, 8, t->w - 20, 0, false);
+			draw_text(cr, t->live_lines[0], FONT_LIGHT, t->size == TILE_WIDE ? 30 : 21,
+				10, 26, t->w - 20, 0, false);
+			if (t->live_lines[1][0]) {
+				cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+				draw_text(cr, t->live_lines[1], FONT_REGULAR, 12.5, 10,
+					t->size == TILE_WIDE ? 64 : 54, t->w - 20, 0, false);
+			}
+		} else {
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+			draw_text(cr, "no alarms set", FONT_SEMILIGHT, t->size == TILE_WIDE ? 20 : 15,
+				10, 14, t->w - 20, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.72);
+			draw_text(cr, "tap to add alarm", FONT_REGULAR, 12,
+				10, t->size == TILE_WIDE ? 44 : 38, t->w - 20, 0, false);
+		}
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		g_dump_name = "tile-back";
+		zt_buffer_show(server, &t->back_layer, buffer, cr, t->w, t->h);
+		t->back_stale = false;
+		return;
+	}
+
+	if (t->kind == TK_CALENDAR) {
+		time_t now_t = time(NULL);
+		struct tm tm;
+		localtime_r(&now_t, &tm);
+		char full_date[64], mon[32];
+		strftime(full_date, sizeof(full_date), "%A, %B %d", &tm);
+		strftime(mon, sizeof(mon), "%B %Y", &tm);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		if (t->live && t->live_lines[0][0] && strcasestr(t->live_lines[0], "no upcoming") == NULL) {
+			draw_text(cr, t->live_lines[0], FONT_SEMIBOLD, t->size == TILE_WIDE ? 18 : 14,
+				10, 12, t->w - 20, 0, false);
+			if (t->live_lines[1][0]) {
+				cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+				draw_text(cr, t->live_lines[1], FONT_REGULAR, 13, 10, 38, t->w - 20, 0, false);
+			}
+			if (t->live_lines[2][0]) {
+				cairo_set_source_rgba(cr, 1, 1, 1, 0.72);
+				draw_text(cr, t->live_lines[2], FONT_REGULAR, 12, 10, 58, t->w - 20, 0, false);
+			}
+		} else {
+			draw_text(cr, t->live_extra[0][0] ? t->live_extra[0] : mon,
+				FONT_LIGHT, t->size == TILE_WIDE ? 28 : 19, 10, 10, t->w - 20, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+			draw_text(cr, full_date, FONT_REGULAR, 13, 10,
+				t->size == TILE_WIDE ? 46 : 38, t->w - 20, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.72);
+			draw_text(cr, t->live_lines[2][0] ? t->live_lines[2] : "0 events today",
+				FONT_REGULAR, 12, 10, t->size == TILE_WIDE ? 68 : 58, t->w - 20, 0, false);
+		}
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		g_dump_name = "tile-back";
+		zt_buffer_show(server, &t->back_layer, buffer, cr, t->w, t->h);
+		t->back_stale = false;
+		return;
+	}
+
+	if (t->kind == TK_WEATHER && t->live && (t->live_extra[0][0] || t->live_lines[1][0])) {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		if (t->size == TILE_WIDE && t->live_extra[0][0]) {
+			double cw = (t->w - 16.0) / 3.0;
+			for (int k = 0; k < 3 && t->live_extra[k][0]; k++) {
+				char day[24] = "", ic[24] = "cloud", hl[32] = "";
+				sscanf(t->live_extra[k], "%23[^|]|%23[^|]|%31[^\n]", day, ic, hl);
+				double cx = 8.0 + k * cw + cw * 0.5;
+				draw_text(cr, day, FONT_SEMIBOLD, 13, 8.0 + k * cw, 10, cw, 0, true);
+				draw_wp_weather_glyph(cr, ic, cx, t->h * 0.44, 30);
+				draw_text(cr, hl, FONT_REGULAR, 13, 8.0 + k * cw, t->h * 0.62, cw, 0, true);
+			}
+			char cap[80];
+			snprintf(cap, sizeof(cap), "%s · 3-day forecast", t->live_title[0] ? t->live_title : t->label);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.88);
+			draw_text(cr, cap, FONT_REGULAR, 12.5, 10, t->h - 23, t->w - 20, 0, false);
+		} else {
+			char day[24] = "Tomorrow", ic[24] = "", hl[32] = "";
+			if (t->live_extra[0][0]) sscanf(t->live_extra[0], "%23[^|]|%23[^|]|%31[^\n]", day, ic, hl);
+			draw_text(cr, day, FONT_SEMIBOLD, 13, 10, 10, t->w - 50, 0, false);
+			if (ic[0]) draw_wp_weather_glyph(cr, ic, t->w - 26, 26, 26);
+			if (hl[0]) draw_text(cr, hl, FONT_LIGHT, 24, 10, 28, t->w - 50, 0, false);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+			draw_text(cr, t->live_lines[1], FONT_REGULAR, 12.5, 10, 62, t->w - 20, 0, false);
+			draw_text(cr, t->live_lines[2], FONT_REGULAR, 12.5, 10, 80, t->w - 20, 0, false);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			draw_text(cr, t->live_title[0] ? t->live_title : t->label, FONT_REGULAR, 12.5, 10, t->h - 23, t->w - 20, 0, false);
+		}
+		g_dump_name = "tile-back";
+		zt_buffer_show(server, &t->back_layer, buffer, cr, t->w, t->h);
+		t->back_stale = false;
+		return;
+	}
+
+	/* Generic & WhatsApp WP 8.1 Notification Flip back face (never used by Discord Phoenix) */
+	if ((t->kind == TK_GENERIC || t->kind == TK_WHATSAPP) && t->notif_count > 0) {
+		int pages = t->notif_distinct > 0 ? t->notif_distinct : (t->notif_count > 3 ? 3 : t->notif_count);
+		int page = t->notif_page < 0 ? 0 : t->notif_page;
+		int idx = page % pages;
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->notif_titles[idx], FONT_SEMIBOLD,
+			t->size == TILE_WIDE ? 16 : 13.5, 10, 8, t->w - 20, 0, false);
+		if (t->notif_texts[idx][0]) {
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.88);
+			PangoLayout *layout = pango_cairo_create_layout(cr);
+			PangoFontDescription *desc = pango_font_description_from_string(FONT_REGULAR);
+			pango_font_description_set_absolute_size(desc, (t->size == TILE_WIDE ? 13.5 : 12.0) * PANGO_SCALE);
+			pango_layout_set_font_description(layout, desc);
+			pango_layout_set_width(layout, (int)((t->w - 20) * PANGO_SCALE));
+			pango_layout_set_height(layout, (int)((t->h - 56) * PANGO_SCALE));
+			pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+			pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+			pango_layout_set_text(layout, t->notif_texts[idx], -1);
+			cairo_move_to(cr, 10, t->size == TILE_WIDE ? 32 : 28);
+			pango_cairo_show_layout(cr, layout);
+			pango_font_description_free(desc);
+			g_object_unref(layout);
+		}
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 44, 0, false);
+		char cs[16];
+		snprintf(cs, sizeof(cs), "%d", t->notif_count);
+		draw_text(cr, cs, FONT_SEMILIGHT, 13, t->w - 8 - text_width(cs, FONT_SEMILIGHT, 13),
+			t->h - 23, 0, 0, false);
+		g_dump_name = "tile-back";
+		zt_buffer_show(server, &t->back_layer, buffer, cr, t->w, t->h);
+		t->back_stale = false;
+		return;
+	}
+
 	if (t->live_image[0]) {
 		int pw = (int)ceil((t->size == TILE_WIDE ? t->h : t->w) * server->scale), ph = (int)ceil(t->h * server->scale);
 		struct stat st;
@@ -6149,11 +8232,9 @@ static void draw_tile_back(struct zt_server *server, int i) {
 			cairo_restore(cr);
 			cairo_surface_destroy(art);
 			if (t->size == TILE_WIDE) {
-				/* a square of the picture, the lines beside it */
 				t->back_x = t->h + 8;
 				t->back_w = t->w - t->h - 16;
 			} else {
-				/* the picture behind them, dimmed so they read */
 				cairo_set_source_rgba(cr, 0, 0, 0, 0.58);
 				cairo_paint(cr);
 			}
@@ -6169,7 +8250,7 @@ static void draw_tile_back(struct zt_server *server, int i) {
 	for (int k = 0; k < 3; k++) {
 		t->sweep_w[k] = 0;
 		if (!t->live_lines[k][0] || BACK_LINE_Y(t, k) + size > t->h - 25) {
-			continue;	/* (a line that would run into the caption is left out) */
+			continue;
 		}
 		const char *font = k == 0 && !t->live_value[0] ? FONT_SEMIBOLD : FONT_REGULAR;
 		double whole = ceil(text_width(t->live_lines[k], font, size)) + 1;
@@ -6177,8 +8258,6 @@ static void draw_tile_back(struct zt_server *server, int i) {
 			draw_text(cr, t->live_lines[k], font, size, t->back_x, BACK_LINE_Y(t, k), t->back_w, 0, false);
 			continue;
 		}
-		/* too long: on a strip of its own, which the tile loop slides
-		 * along under a window the width of the box */
 		cairo_t *lc;
 		struct zt_buffer *strip = zt_buffer_create(server, whole, size * 1.6, &lc);
 		cairo_set_source_rgb(lc, 1, 1, 1);
@@ -6187,8 +8266,6 @@ static void draw_tile_back(struct zt_server *server, int i) {
 		zt_buffer_show(server, &t->sweep_layer[k], strip, lc, whole, size * 1.6);
 		t->sweep_w[k] = whole;
 	}
-	/* (the caption goes over the picture's square on a wide tile: it sits
-	 * where the lines do) */
 	draw_text(cr, t->live_title[0] ? t->live_title : t->label, FONT_REGULAR, 13, t->back_x, t->h - 23,
 		t->back_w, 0, false);
 	if (t->live_progress >= 0) {
@@ -6237,7 +8314,7 @@ static void tile_faces(struct zt_server *server, int i) {
 	 * times a second, and each repaint (two faces, 4-7 ms) in a turn made
 	 * its frames 30-60 ms apart (2026-11-22) */
 	bool seen = tile_on_screen(server, t) && !shell_in_motion(server) && server->rot_phase == ROT_IDLE;
-	bool has_back = t->size != TILE_SMALL && t->live;
+	bool has_back = tile_has_back(t);
 	if (has_back && (seen || !t->back_layer.tex)) {
 		draw_tile_back(server, i);
 	} else {
@@ -6251,16 +8328,264 @@ static void tile_faces(struct zt_server *server, int i) {
 	}
 }
 
+/* Match a notification (who/app) to a Start tile. */
+static bool tile_matches_note(const struct tile *t, const char *who, const char *app) {
+	char key[128];
+	tile_key(t, key, sizeof(key));
+	if (who && who[0]) {
+		if (strcasecmp(key, who) == 0) return true;
+		if (strlen(key) >= 4 && strcasestr(who, key)) return true;
+		if (strlen(who) >= 4 && strcasestr(key, who)) return true;
+		/* Discord Phoenix / WhatsApp / ZapTide desktop-entry cross-match */
+		if (t->kind == TK_DISCORD_COUNT && strcasestr(who, "discord")) return true;
+		if (t->kind == TK_WHATSAPP && (strcasestr(who, "whatsapp") || strcasestr(who, "zaptide"))) return true;
+	}
+	if (app && app[0]) {
+		if (strcasecmp(t->label, app) == 0) return true;
+		if (strlen(app) >= 4 && strcasestr(t->label, app)) return true;
+		if (strlen(t->label) >= 4 && strcasestr(app, t->label)) return true;
+		if (t->kind == TK_DISCORD_COUNT && strcasestr(app, "discord")) return true;
+		if (t->kind == TK_WHATSAPP && (strcasestr(app, "whatsapp") || strcasestr(app, "zaptide"))) return true;
+	}
+	return false;
+}
+
+static void wp81_notifs_save(struct zt_server *server) {
+	char root[300], path[340];
+	wp81_cache_root(root, sizeof(root));
+	snprintf(path, sizeof(path), "%s/notifs", root);
+	char *buf = malloc((size_t)MAX_NOTES * 440 + 16);
+	if (!buf) return;
+	size_t off = 0;
+	for (int i = 0; i < server->n_notes; i++) {
+		char app[32], who[96], title[48], text[200];
+		wp81_strip_ctrl(app, sizeof(app), server->notes[i].app);
+		wp81_strip_ctrl(who, sizeof(who), server->notes[i].who);
+		wp81_strip_ctrl(title, sizeof(title), server->notes[i].title);
+		wp81_strip_ctrl(text, sizeof(text), server->notes[i].text);
+		int n = snprintf(buf + off, (size_t)MAX_NOTES * 440 - off, "%lld\x1f%s\x1f%s\x1f%s\x1f%s\n",
+			(long long)server->notes[i].at, app, who, title, text);
+		if (n <= 0 || off + (size_t)n >= (size_t)MAX_NOTES * 440) break;
+		off += (size_t)n;
+	}
+	wp81_atomic_write(path, buf, off);
+	free(buf);
+	server->notifs_disk_dirty = false;
+}
+
+static void wp81_notifs_load(struct zt_server *server) {
+	if (server->notifs_loaded) return;
+	server->notifs_loaded = true;
+	if (server->n_notes > 0) return;
+	char root[300], path[340], line[512];
+	wp81_cache_root(root, sizeof(root));
+	snprintf(path, sizeof(path), "%s/notifs", root);
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	while (fgets(line, sizeof(line), f) && server->n_notes < MAX_NOTES) {
+		line[strcspn(line, "\n")] = 0;
+		char *p1 = strchr(line, '\x1f');
+		char *p2 = p1 ? strchr(p1 + 1, '\x1f') : NULL;
+		char *p3 = p2 ? strchr(p2 + 1, '\x1f') : NULL;
+		char *p4 = p3 ? strchr(p3 + 1, '\x1f') : NULL;
+		if (!p4) continue;
+		*p1++ = 0; *p2++ = 0; *p3++ = 0; *p4++ = 0;
+		int idx = server->n_notes++;
+		memset(&server->notes[idx], 0, sizeof(server->notes[idx]));
+		server->notes[idx].at = (time_t)atoll(line);
+		snprintf(server->notes[idx].app, sizeof(server->notes[idx].app), "%s", p1);
+		snprintf(server->notes[idx].who, sizeof(server->notes[idx].who), "%s", p2);
+		snprintf(server->notes[idx].title, sizeof(server->notes[idx].title), "%s", p3);
+		snprintf(server->notes[idx].text, sizeof(server->notes[idx].text), "%s", p4);
+		server->notes[idx].nid = 0;
+	}
+	fclose(f);
+	if (server->n_notes > 0) {
+		server->notes_dirty = true;
+	}
+}
+
+/* Sync server->notes[] into every pinned tile's unread count & preview queue. */
+static void tiles_sync_notifs(struct zt_server *server) {
+	if (server->notifs_disk_dirty) {
+		wp81_notifs_save(server);
+	}
+	for (int i = 0; i < server->n_tiles; i++) {
+		struct tile *t = &server->tiles[i];
+		if (t->kind == TK_PEOPLE || t->kind == TK_SPOTIFY || t->kind == TK_CLOCK ||
+				t->kind == TK_CALENDAR || t->kind == TK_WEATHER) {
+			continue;
+		}
+		int old_count = t->notif_count;
+		int old_distinct = t->notif_distinct;
+		char old_t0[48], old_b0[200];
+		snprintf(old_t0, sizeof(old_t0), "%s", t->notif_titles[0]);
+		snprintf(old_b0, sizeof(old_b0), "%s", t->notif_texts[0]);
+		t->notif_count = 0;
+		t->notif_distinct = 0;
+		memset(t->notif_titles, 0, sizeof(t->notif_titles));
+		memset(t->notif_texts, 0, sizeof(t->notif_texts));
+		for (int n = 0; n < server->n_notes; n++) {
+			if (!tile_matches_note(t, server->notes[n].who, server->notes[n].app)) {
+				continue;
+			}
+			if (t->kind == TK_WHATSAPP) {
+				const char *chat = server->notes[n].title[0] ? server->notes[n].title : server->notes[n].who;
+				bool dup = false;
+				for (int d = 0; d < t->notif_distinct; d++) {
+					if (chat[0] && strcasecmp(t->notif_titles[d], chat) == 0) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup && t->notif_distinct < 6) {
+					snprintf(t->notif_titles[t->notif_distinct], sizeof(t->notif_titles[0]),
+						"%s", chat);
+					snprintf(t->notif_texts[t->notif_distinct], sizeof(t->notif_texts[0]),
+						"%s", server->notes[n].text);
+					t->notif_distinct++;
+				}
+			} else if (t->notif_distinct < 3 && t->kind != TK_DISCORD_COUNT) {
+				snprintf(t->notif_titles[t->notif_distinct], sizeof(t->notif_titles[0]),
+					"%s", server->notes[n].title);
+				snprintf(t->notif_texts[t->notif_distinct], sizeof(t->notif_texts[0]),
+					"%s", server->notes[n].text);
+				t->notif_distinct++;
+			}
+			t->notif_count++;
+		}
+		bool changed = (old_count != t->notif_count) || (old_distinct != t->notif_distinct) ||
+			(t->kind != TK_DISCORD_COUNT &&
+				(strcmp(old_t0, t->notif_titles[0]) != 0 || strcmp(old_b0, t->notif_texts[0]) != 0));
+		if (!changed) {
+			continue;
+		}
+		if (t->notif_count == 0) {
+			t->notif_page = 0;
+			if (!tile_has_back(t) && (t->flip > 1.0f || t->peek > 0.01f)) {
+				animate(server, &t->flip, 0.0f, 380, 0, false);
+				animate(server, &t->peek, 0.0f, 320, 0, false);
+			}
+		} else if (old_count == 0) {
+			t->notif_page = t->kind == TK_WHATSAPP ? -1 : 0;
+			t->next_flip_ms = now_ms() + 1400 + (t->anim_seed % 2500);
+		}
+		tile_faces(server, i);
+	}
+}
+
+static void lock_notes_changed(struct zt_server *server);
+
+static void tile_clear_notifs_for_cmd(struct zt_server *server, const char *command) {
+	if (!command || !command[0] || server->n_notes == 0) {
+		return;
+	}
+	int ti = -1;
+	for (int i = 0; i < server->n_tiles; i++) {
+		if (!strcmp(server->tiles[i].command, command)) {
+			ti = i;
+			break;
+		}
+	}
+	if (ti < 0) {
+		return;
+	}
+	bool removed = false;
+	for (int n = server->n_notes - 1; n >= 0; n--) {
+		if (tile_matches_note(&server->tiles[ti], server->notes[n].who, server->notes[n].app)) {
+			memmove(&server->notes[n], &server->notes[n + 1],
+				sizeof(server->notes[0]) * (size_t)(server->n_notes - n - 1));
+			server->n_notes--;
+			removed = true;
+		}
+	}
+	if (removed) {
+		server->notes_dirty = true;
+		server->notifs_disk_dirty = true;
+		lock_notes_changed(server);
+		tiles_sync_notifs(server);
+		damage(server);
+	}
+}
+
+static void wp81_live_cache_dir(char *out, size_t size) {
+	char root[300];
+	wp81_cache_root(root, sizeof(root));
+	snprintf(out, size, "%s/live", root);
+	mkdir(out, 0700);
+}
+
+static void wp81_live_cache_path(const char *key, char *out, size_t size) {
+	char dir[340];
+	wp81_live_cache_dir(dir, sizeof(dir));
+	snprintf(out, size, "%s/%s", dir, key);
+}
+
+static void wp81_live_cache_remove(const struct tile *t) {
+	char key[128], path[512];
+	tile_key(t, key, sizeof(key));
+	if (!key[0]) return;
+	wp81_live_cache_path(key, path, sizeof(path));
+	unlink(path);
+}
+
+static void wp81_live_cache_save(const struct tile *t) {
+	if (t->sig_builtin || t->kind == TK_GALLERY || t->kind == TK_SPOTIFY) {
+		return;
+	}
+	char key[128], path[512], buf[2048];
+	tile_key(t, key, sizeof(key));
+	if (!key[0]) return;
+	wp81_live_cache_path(key, path, sizeof(path));
+	size_t off = 0;
+	char v[256];
+#define WP_KV(k, val) do { if ((val)[0]) { wp81_strip_ctrl(v, sizeof(v), (val)); \
+	int _n = snprintf(buf + off, sizeof(buf) - off, "%s=%s\n", (k), v); \
+	if (_n > 0 && off + (size_t)_n < sizeof(buf)) off += (size_t)_n; } } while (0)
+	WP_KV("title", t->live_title);
+	WP_KV("value", t->live_value);
+	for (int k = 0; k < 3; k++) WP_KV("line", t->live_lines[k]);
+	WP_KV("badge", t->live_badge);
+	WP_KV("image", t->live_image);
+	WP_KV("style", t->live_style);
+	WP_KV("anim", t->live_anim);
+	WP_KV("sub", t->live_sub);
+	WP_KV("icon", t->live_icon);
+	WP_KV("time", t->live_time);
+	WP_KV("extra0", t->live_extra[0]);
+	WP_KV("extra1", t->live_extra[1]);
+	WP_KV("extra2", t->live_extra[2]);
+#undef WP_KV
+	if (t->live_count > 0) {
+		int n = snprintf(buf + off, sizeof(buf) - off, "count=%d\n", t->live_count);
+		if (n > 0 && off + (size_t)n < sizeof(buf)) off += (size_t)n;
+	}
+	if (t->live_progress >= 0) {
+		int n = snprintf(buf + off, sizeof(buf) - off, "progress=%d\n", t->live_progress);
+		if (n > 0 && off + (size_t)n < sizeof(buf)) off += (size_t)n;
+	}
+	if (off > 0) {
+		wp81_atomic_write(path, buf, off);
+	}
+}
+
 static void tile_signal_clear(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	if (!t->live) {
 		return;
 	}
+	wp81_live_cache_remove(t);
 	t->live = false;
+	t->live_from_cache = false;
 	t->live_mtime = 0;
 	t->live_count = 0;
 	t->live_badge[0] = t->live_image[0] = t->live_value[0] = 0;
 	t->live_progress = -1;
+	if (t->kind == TK_SPOTIFY) {
+		t->mr_playing = false;
+		animate(server, &t->mr_overlay, 0.0f, 380, 0, false);
+		wp81_spotify_state_save(server, t);
+	}
 	if (t->flip > 1.0f) {
 		animate(server, &t->flip, 0.0f, 500, 0, false);	/* back to its front */
 	}
@@ -6288,6 +8613,22 @@ static void tile_signal_field(struct tile *t, int *n_lines, const char *key, con
 		if (t->live_progress > 100) {
 			t->live_progress = 100;
 		}
+	} else if (!strcmp(key, "style")) {
+		snprintf(t->live_style, sizeof(t->live_style), "%s", value);
+	} else if (!strcmp(key, "anim")) {
+		snprintf(t->live_anim, sizeof(t->live_anim), "%s", value);
+	} else if (!strcmp(key, "sub")) {
+		snprintf(t->live_sub, sizeof(t->live_sub), "%s", value);
+	} else if (!strcmp(key, "icon")) {
+		snprintf(t->live_icon, sizeof(t->live_icon), "%s", value);
+	} else if (!strcmp(key, "time")) {
+		snprintf(t->live_time, sizeof(t->live_time), "%s", value);
+	} else if (!strcmp(key, "extra0")) {
+		snprintf(t->live_extra[0], sizeof(t->live_extra[0]), "%s", value);
+	} else if (!strcmp(key, "extra1")) {
+		snprintf(t->live_extra[1], sizeof(t->live_extra[1]), "%s", value);
+	} else if (!strcmp(key, "extra2")) {
+		snprintf(t->live_extra[2], sizeof(t->live_extra[2]), "%s", value);
 	}
 }
 
@@ -6296,16 +8637,74 @@ static void tile_signal_begin(struct tile *t) {
 	memset(t->live_lines, 0, sizeof(t->live_lines));
 	t->live_count = 0;
 	t->live_value[0] = t->live_badge[0] = t->live_image[0] = 0;
+	t->live_style[0] = t->live_anim[0] = t->live_sub[0] = t->live_icon[0] = t->live_time[0] = 0;
+	memset(t->live_extra, 0, sizeof(t->live_extra));
 	t->live_progress = -1;
 }
 
 /* The signal has been set on tile i: show it. */
 static void tile_signal_commit(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
+	t->kind = tile_classify(t);
+	if (t->kind == TK_GALLERY) {
+		t->live = false;
+		return;
+	}
 	if (!t->live) {
-		t->next_flip_ms = now_ms() + 2000 + (uint32_t)(rand() % 4000);
+		t->next_flip_ms = now_ms() + 1800 + (t->anim_seed % 4000);
 	}
 	t->live = true;
+	if (t->kind == TK_SPOTIFY) {
+		bool playing = !strcmp(t->live_badge, "play");
+		bool track_changed = strcmp(t->mr_track, t->live_lines[0]) != 0 ||
+			strcmp(t->mr_artist, t->live_lines[1]) != 0;
+		snprintf(t->mr_track, sizeof(t->mr_track), "%s", t->live_lines[0]);
+		snprintf(t->mr_artist, sizeof(t->mr_artist), "%s", t->live_lines[1]);
+		t->mr_playing = playing;
+		if (t->live_image[0]) {
+			const char *ip = !strncmp(t->live_image, "file://", 7) ? t->live_image + 7 : t->live_image;
+			struct stat ist;
+			int64_t isz = 0, imt = 0;
+			if (stat(ip, &ist) == 0) {
+				isz = (int64_t)ist.st_size;
+				imt = (int64_t)ist.st_mtim.tv_sec * 1000000000LL + ist.st_mtim.tv_nsec;
+			}
+			if (strcmp(t->mr_last_img, t->live_image) != 0 ||
+					t->mr_last_size != isz || t->mr_last_mtime_ns != imt) {
+				snprintf(t->mr_last_img, sizeof(t->mr_last_img), "%s", t->live_image);
+				t->mr_last_size = isz;
+				t->mr_last_mtime_ns = imt;
+				spotify_art_ingest(server, t->live_image);
+			}
+		}
+		if (track_changed || playing || t->live_image[0]) {
+			t->mr_change_ms = now_ms();
+			if (server->width > 0) {
+				draw_tile_mr_overlay(server, t);
+			}
+			if (t->mr_track[0] && t->size != TILE_SMALL) {
+				animate(server, &t->mr_overlay, playing ? 1.0f : 0.85f, 320, 0, false);
+			} else {
+				animate(server, &t->mr_overlay, 0.0f, 280, 0, false);
+			}
+		}
+		wp81_spotify_state_save(server, t);
+		damage(server);
+		return;
+	}
+	if (!t->live_from_cache) {
+		wp81_live_cache_save(t);
+	}
+	if (t->kind == TK_ALARMS) {
+		bool want = (t->live && (strcmp(t->live_lines[0], "soon") == 0 ||
+			(strcasecmp(t->live_badge, "On") == 0 && t->live_title[0] &&
+			 strcasecmp(t->live_title, "Alarms") != 0)));
+		if (want != server->alarm_soon) {
+			server->alarm_soon = want;
+			if (server->width > 0 && server->lock_layer.tex) draw_lock_clock(server);
+			damage(server);
+		}
+	}
 	tile_faces(server, i);
 }
 
@@ -6316,7 +8715,7 @@ static void live_read(struct zt_server *server) {
 	for (int i = 0; i < server->n_tiles; i++) {
 		struct tile *t = &server->tiles[i];
 		char key[128], path[384];
-		if (t->sig_builtin) {
+		if (t->sig_builtin || t->kind == TK_GALLERY) {
 			continue;
 		}
 		tile_key(t, key, sizeof(key));
@@ -6325,11 +8724,33 @@ static void live_read(struct zt_server *server) {
 		if (stat(path, &st) != 0) {
 			if (t->live && t->live_mtime) {
 				tile_signal_clear(server, i);	/* (a signal that came by the pipe has no file) */
+			} else if (!t->live && !t->live_cache_tried && t->kind != TK_SPOTIFY) {
+				t->live_cache_tried = true;
+				char cpath[512];
+				wp81_live_cache_path(key, cpath, sizeof(cpath));
+				FILE *cf = fopen(cpath, "r");
+				if (cf) {
+					char line[300];
+					int n = 0;
+					tile_signal_begin(t);
+					while (fgets(line, sizeof(line), cf)) {
+						line[strcspn(line, "\n")] = 0;
+						char *eq = strchr(line, '=');
+						if (eq) {
+							*eq = 0;
+							tile_signal_field(t, &n, line, eq + 1);
+						}
+					}
+					fclose(cf);
+					t->live_mtime = 0;
+					t->live_from_cache = true;
+					tile_signal_commit(server, i);
+				}
 			}
 			continue;
 		}
 		int64_t mtime = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
-		if (t->live && mtime == t->live_mtime) {
+		if (t->live && !t->live_from_cache && mtime == t->live_mtime) {
 			continue;
 		}
 		FILE *f = fopen(path, "r");
@@ -6348,6 +8769,7 @@ static void live_read(struct zt_server *server) {
 			}
 		}
 		fclose(f);
+		t->live_from_cache = false;
 		t->live_mtime = mtime;
 		tile_signal_commit(server, i);
 	}
@@ -6382,6 +8804,7 @@ static void live_signal(struct zt_server *server, char *args) {
 		}
 		field = next;
 	}
+	t->live_from_cache = false;
 	t->live_mtime = 0;	/* no file behind it: a missing file does not take it away */
 	tile_signal_commit(server, i);
 }
@@ -6646,32 +9069,122 @@ static const char *signal_short(struct zt_server *server, const char *command, c
 	return out;
 }
 
-/* a live tile turns to its back (or its front) */
+/* a live tile turns to its back (or its front) via 3D perspective flip or vertical peek slide */
 static void tile_flip_to(struct zt_server *server, struct tile *t, bool to_back) {
 	uint32_t now = now_ms();
+	int idx = (int)(t - server->tiles);
 	if (to_back) {
-		t->sweep_since = now;	/* its long lines start again from their beginnings */
+		t->sweep_since = now;
+		/* Cycle distinct chats for WhatsApp (Logo -> Chat A -> Logo -> Chat B) & generic multi-unread */
+		if ((t->kind == TK_GENERIC || t->kind == TK_WHATSAPP) && t->notif_distinct > 0) {
+			if (t->notif_distinct > 1 || t->notif_page < 0) {
+				t->notif_page = (t->notif_page + 1) % t->notif_distinct;
+				t->back_stale = true;
+			}
+		}
 	}
 	if (to_back && t->back_stale) {
-		draw_tile_back(server, (int)(t - server->tiles));
+		draw_tile_back(server, idx);
 	} else if (!to_back && t->front_stale) {
-		draw_tile(server, (int)(t - server->tiles));
+		draw_tile(server, idx);
 		t->front_stale = false;
 	}
-	/* the Windows Phone live-tile notify flip: the face turns in and rocks
-	 * back a little (NotificationCycleShow overshoots -180 -> 35 -> -6 -> 0) */
-	animate_spring(server, &t->flip, to_back ? 180.0f : 0.0f, 520, 0.08f);
-	/* the back stays up a while to be read; the front a random while */
-	t->next_flip_ms = now + (to_back ? 5000 + (uint32_t)(rand() % 3000) :
-		4000 + (uint32_t)(rand() % 6000));
+	/* Choose authentic WP 8.1 transition primitive */
+	bool use_slide = t->kind != TK_WHATSAPP && (
+		(t->kind == TK_CALENDAR && (rand() % 3) == 0) ||
+		(!strcmp(t->live_anim, "slide") && t->kind != TK_GALLERY));
+	t->use_peek = use_slide;
+	if (use_slide) {
+		t->flip = 0.0f;
+		animate(server, &t->peek, to_back ? 1.0f : 0.0f, 520, 0, false);
+	} else {
+		t->peek = 0.0f;
+		t->flip_axis_y = t->kind != TK_WHATSAPP && (t->kind == TK_WEATHER && (rand() % 4) == 0);
+		/* Authentic WP 8.1 NotificationCycleShow overshoot rock-back */
+		animate_spring(server, &t->flip, to_back ? 180.0f : 0.0f, 540, 0.08f);
+	}
+	/* Staggered hold: backs linger 4.2-6.5s to be read; fronts 4.5-9.5s (WhatsApp cycles crisply) */
+	if (t->kind == TK_WHATSAPP) {
+		t->next_flip_ms = now + (to_back ? 3400 + (uint32_t)(rand() % 1200) :
+			3200 + (uint32_t)(rand() % 1300));
+	} else {
+		t->next_flip_ms = now + (to_back ? 4200 + (uint32_t)(rand() % 2300) :
+			4500 + (uint32_t)(rand() % 5000));
+	}
 	damage(server);
 }
 
-/* Once a second while the screen is on: a tile off the screen that has come
- * back gets its up-to-date faces, the power draw is read when it is looked
- * at, at most one tile turns, and signal files are looked for only if the
- * directory could not be watched. */
-#define LIVE_FLIP_GAP_MS	12000
+/* Trigger 1-3 randomized WP 8.1 People cell flips/slides with 200-400ms cascade. */
+static void wp81_people_tick(struct zt_server *server, uint32_t now) {
+	if (!server->people_loaded) {
+		people_photos_load(server);
+	}
+	bool has_people = false;
+	int n_cells = 9;
+	for (int i = 0; i < server->n_tiles; i++) {
+		struct tile *t = &server->tiles[i];
+		if (t->kind == TK_PEOPLE && t->size != TILE_SMALL && tile_on_screen(server, t)) {
+			has_people = true;
+			if (t->size == TILE_WIDE) n_cells = 18;
+		}
+	}
+	if (!has_people || now < server->people_next_burst_ms) {
+		return;
+	}
+	int burst = 1 + (rand() % 3);
+	uint32_t delay = 0;
+	for (int b = 0; b < burst; b++) {
+		int ci = rand() % n_cells;
+		struct wp81_cell *c = &server->people_cells[ci];
+		if (animating(server, &c->flip) || animating(server, &c->slide)) {
+			continue;
+		}
+		if (server->people_n > 1) {
+			c->back = (rand() % (server->people_n + 2) < server->people_n) ?
+				(rand() % server->people_n) : -(1 + (rand() % PEOPLE_SHADES));
+			if (c->back == c->front) c->back = (c->front + 1) % server->people_n;
+		} else {
+			int next_shade = -(1 + (rand() % PEOPLE_SHADES));
+			if (next_shade == c->front) next_shade = -(1 + ((-c->front) % PEOPLE_SHADES));
+			c->back = next_shade;
+		}
+		c->is_slide = (rand() % 5) == 0;
+		c->axis_y = (rand() % 2) == 0;
+		c->pending_swap = true;
+		if (c->is_slide) {
+			c->slide = 0.0f;
+			animate(server, &c->slide, 1.0f, 460, delay, false);
+		} else {
+			c->flip = 0.0f;
+			animate(server, &c->flip, 180.0f, 520, delay, false);
+		}
+		delay += 200 + (uint32_t)(rand() % 200);
+	}
+	server->people_next_burst_ms = now + 1500 + (uint32_t)(rand() % 2500);
+	damage(server);
+}
+
+/* Single-cover Spotify tile: only auto-hide Track/Artist overlay after 5s paused. */
+static void wp81_spotify_tick(struct zt_server *server, uint32_t now) {
+	if (!server->spotify_loaded) {
+		spotify_art_load_cache(server);
+	}
+	for (int i = 0; i < server->n_tiles; i++) {
+		struct tile *t = &server->tiles[i];
+		if (t->kind == TK_SPOTIFY && t->size != TILE_SMALL && tile_on_screen(server, t)) {
+			/* Gently hide overlay if paused after 5s so album art breathes cleanly */
+			if (!t->mr_playing && t->mr_overlay > 0.05f && now - t->mr_change_ms > 5000) {
+				animate(server, &t->mr_overlay, 0.0f, 420, 0, false);
+				damage(server);
+			}
+			break;
+		}
+	}
+}
+
+/* Global staggered scheduler: pauses completely when Start is off-screen,
+ * locked, display-off, editing, or scrolling. */
+#define LIVE_FLIP_GAP_MS	4200
 static bool shell_in_motion(struct zt_server *server);
 static void live_tick(struct zt_server *server) {
 	static int ticks;
@@ -6680,59 +9193,80 @@ static void live_tick(struct zt_server *server) {
 	}
 	if (!server->live_started) {
 		server->live_started = true;
+		wp81_notifs_load(server);
 		live_read(server);
+		tiles_sync_notifs(server);
+	}
+	if (!retro_on(server) && server->width > 0) {
+		people_shades_ensure(server);
+		(void)wp81_vignette_get(server);
+		if (!server->people_loaded) {
+			people_photos_load(server);
+		}
+		if (!server->spotify_loaded) {
+			spotify_art_load_cache(server);
+		}
 	}
 	if (shell_in_motion(server) || server->rot_phase != ROT_IDLE) {
-		/* nothing painted while Start moves or turns: the power tile's two
-		 * faces (2-4 ms each) and a stale tile repainted each second landed
-		 * in the first swipe after the screen came on (2026-11-21); the
-		 * next tick after it stops does it */
 		return;
 	}
 	power_tick(server, false);
-	if (server->shown || !server->screen_on || server->locked || server->editing) {
+	if (server->shown || !server->screen_on || server->locked || server->editing ||
+			server->hyper || server->switcher || server->switch_t > 0.001f ||
+			server->page > 0.5f || retro_on(server)) {
 		return;
 	}
 	uint32_t now = now_ms();
 	for (int i = 0; i < server->n_tiles; i++) {
 		struct tile *t = &server->tiles[i];
-		if ((t->front_stale || t->back_stale) && !retro_on(server) && tile_on_screen(server, t)) {
-			if (t->back_stale && t->flip > 90.0f) {
+		if ((t->front_stale || t->back_stale) && tile_on_screen(server, t)) {
+			if (t->back_stale && (t->flip > 90.0f || t->peek > 0.5f)) {
 				draw_tile_back(server, i);
 			}
-			if (t->front_stale && t->flip < 90.0f) {
+			if (t->front_stale && t->flip < 90.0f && t->peek < 0.5f) {
 				draw_tile(server, i);
 				t->front_stale = false;
 			}
 		}
 	}
-	/* One turn on Start at a time, and none within LIVE_FLIP_GAP_MS of the
-	 * last: each turn is ~43 frames of the whole of Start, and with every
-	 * live tile on its own 4-10 s clock they came every few seconds, most of
-	 * Start's idle cost (2026-11-22: 410 frames a minute at rest) */
-	static uint32_t last_flip;
-	if (last_flip && now - last_flip < LIVE_FLIP_GAP_MS) {
+	/* Independent WP 8.1 grid/mosaic engines (pure GPU, low overhead) */
+	wp81_people_tick(server, now);
+	wp81_spotify_tick(server, now);
+
+	if (server->last_live_flip_ms && now - server->last_live_flip_ms < LIVE_FLIP_GAP_MS) {
 		return;
 	}
+	/* Pick the most-overdue visible flippable tile so tiles never flip in unison */
+	int best = -1;
+	uint32_t oldest = 0;
 	for (int i = 0; i < server->n_tiles; i++) {
 		struct tile *t = &server->tiles[i];
-		if (!t->live || !t->back_layer.tex || now < t->next_flip_ms) {
+		if (!tile_has_back(t) || !tile_on_screen(server, t) || now < t->next_flip_ms) {
 			continue;
 		}
-		bool to_back = t->flip < 90.0f;
+		if (!t->back_layer.tex) {
+			draw_tile_back(server, i);
+			t->next_flip_ms = now + 700;
+			continue;
+		}
+		uint32_t overdue = now - t->next_flip_ms;
+		if (best < 0 || overdue > oldest) {
+			best = i;
+			oldest = overdue;
+		}
+	}
+	if (best >= 0) {
+		struct tile *t = &server->tiles[best];
+		bool to_back = t->use_peek ? (t->peek < 0.5f) : (t->flip < 90.0f);
 		if ((to_back && t->back_stale) || (!to_back && t->front_stale)) {
-			/* the face it turns to painted now, at rest, and the turn on the
-			 * next tick: painted (3-5 ms), uploaded and the frost made again
-			 * in the turn's first frame, it missed a vblank (30 ms, 2026-11-22) */
-			if (to_back) draw_tile_back(server, i);
-			else { draw_tile(server, i); t->front_stale = false; }
-			t->next_flip_ms = now + 900;
+			if (to_back) draw_tile_back(server, best);
+			else { draw_tile(server, best); t->front_stale = false; }
+			t->next_flip_ms = now + 600;
 			damage(server);
-			break;
+			return;
 		}
 		tile_flip_to(server, t, to_back);
-		last_flip = now;
-		break;
+		server->last_live_flip_ms = now;
 	}
 }
 
@@ -6777,7 +9311,7 @@ static int home_flip_fired(void *data) {
 		return 0;
 	}
 	struct tile *t = &server->tiles[i];
-	if (t->live && t->back_layer.tex && t->flip < 90.0f) {
+	if (tile_has_back(t) && t->back_layer.tex && t->flip < 90.0f && t->peek < 0.5f) {
 		wlr_log(WLR_INFO, "back from %s: its live tile turns", t->label);
 		tile_flip_to(server, t, true);
 	}
@@ -6844,11 +9378,241 @@ static void tile_back_sweep(struct zt_server *server, struct tile *t, const floa
 	}
 }
 
+/* ---- Unified WP 8.1 GPU Tile Renderer (People, MixRadio, Gallery, Slide) --- */
+
+static void wp81_draw_cell_tex_uv(struct zt_server *server, int idx, const float cm[16],
+		float alpha, bool is_people, float v_off_frac, float v_span_frac) {
+	if (idx >= 0) {
+		struct zt_layer *l = is_people ?
+			(idx < server->people_n ? &server->people_photo[idx] : NULL) :
+			(idx < server->spotify_n ? &server->spotify_art[idx] : NULL);
+		if (l && l->tex) {
+			float v_max = (float)l->ph / l->th;
+			server->uv_off[0] = 0.0f;
+			server->uv_off[1] = v_off_frac * v_max;
+			quad(server, GL_TEXTURE_2D, l->tex, cm, alpha, true, false,
+				(float)l->pw / l->tw, v_span_frac * v_max);
+			server->uv_off[0] = server->uv_off[1] = 0.0f;
+			return;
+		}
+	}
+	int sh = idx < 0 ? ((-idx - 1) % PEOPLE_SHADES) : (idx % PEOPLE_SHADES);
+	if (server->people_shade_tex[sh]) {
+		quad(server, GL_TEXTURE_2D, server->people_shade_tex[sh], cm, alpha, true, false, 1.0f, 1.0f);
+	}
+}
+
+static void wp81_draw_cell_tex(struct zt_server *server, int idx, const float cm[16],
+		float alpha, bool is_people) {
+	wp81_draw_cell_tex_uv(server, idx, cm, alpha, is_people, 0.0f, 1.0f);
+}
+
+static void wp81_draw_people(struct zt_server *server, struct tile *t,
+		const float base_m[16], float alpha) {
+	if (!server->people_shade_tex[0]) {
+		return;	/* pre-baked in draw_start() / live_tick() */
+	}
+	int cols = t->size == TILE_WIDE ? 6 : 3;
+	int rows = 3;
+	/* Snap all pane boundaries to exact integer physical pixels: zero gaps,
+	 * zero gutters, and zero sub-pixel seams at rest or during 3D flips. */
+	double s = server->scale > 0 ? server->scale : 1.0;
+	int pw = (int)llround(t->w * s);
+	int ph = (int)llround(t->h * s);
+	if (pw < cols) pw = cols;
+	if (ph < rows) ph = rows;
+	float left = (float)(-t->w * 0.5);
+	float top = (float)(-t->h * 0.5);
+	for (int r = 0; r < rows; r++) {
+		int y0p = (r * ph + rows / 2) / rows;
+		int y1p = ((r + 1) * ph + rows / 2) / rows;
+		float cy0 = (float)(y0p / s);
+		float ch = (float)((y1p - y0p) / s);
+		for (int c = 0; c < cols; c++) {
+			int x0p = (c * pw + cols / 2) / cols;
+			int x1p = ((c + 1) * pw + cols / 2) / cols;
+			float cx0 = (float)(x0p / s);
+			float cw = (float)((x1p - x0p) / s);
+			int ci = r * cols + c;
+			struct wp81_cell *cell = &server->people_cells[ci % PEOPLE_MAX_CELLS];
+			if (cell->pending_swap && !animating(server, &cell->flip) && !animating(server, &cell->slide)) {
+				if (cell->flip >= 90.0f || cell->slide >= 0.99f) {
+					cell->front = cell->back;
+					cell->flip = 0.0f;
+					cell->slide = 0.0f;
+					cell->pending_swap = false;
+				}
+			}
+			float cm[16];
+			memcpy(cm, base_m, sizeof(cm));
+			mat_translate(cm, left + cx0 + cw * 0.5f, top + cy0 + ch * 0.5f);
+			if (cell->is_slide && cell->slide > 0.001f) {
+				float p = cell->slide;
+				float top_m[16], bot_m[16];
+				/* outgoing shifts up, UV-clipped cleanly at top */
+				if (p < 0.999f) {
+					memcpy(top_m, cm, sizeof(top_m));
+					mat_translate(top_m, -cw * 0.5f, -ch * 0.5f);
+					mat_scale(top_m, cw, ch * (1.0f - p));
+					wp81_draw_cell_tex_uv(server, cell->front, top_m, alpha, true, p, 1.0f - p);
+				}
+				/* incoming slides up from bottom, UV-clipped cleanly */
+				memcpy(bot_m, cm, sizeof(bot_m));
+				mat_translate(bot_m, -cw * 0.5f, -ch * 0.5f + ch * (1.0f - p));
+				mat_scale(bot_m, cw, ch * p);
+				wp81_draw_cell_tex_uv(server, cell->back, bot_m, alpha, true, 0.0f, p);
+			} else {
+				int draw_idx = cell->front;
+				if (cell->flip > 0.01f) {
+					float a = cell->flip;
+					if (a > 90.0f) {
+						a -= 180.0f;
+						draw_idx = cell->back;
+					}
+					if (cell->axis_y) mat_rotate_y(cm, a);
+					else mat_rotate_x(cm, a);
+				}
+				mat_translate(cm, -cw * 0.5f, -ch * 0.5f);
+				mat_scale(cm, cw, ch);
+				wp81_draw_cell_tex(server, draw_idx, cm, alpha, true);
+			}
+		}
+	}
+	/* Bottom-left "People" label scrim overlay */
+	if (t->label_layer.tex) {
+		float lm[16];
+		memcpy(lm, base_m, sizeof(lm));
+		mat_translate(lm, left, (float)(t->h * 0.5) - 34.0f);
+		mat_scale(lm, (float)t->w, 34.0f);
+		quad(server, GL_TEXTURE_2D, t->label_layer.tex, lm, alpha, true, false,
+			(float)t->label_layer.pw / t->label_layer.tw,
+			(float)t->label_layer.ph / t->label_layer.th);
+	}
+}
+
+/* Single high-res aspect-fill cover art for Spotify (zero collage, zero blur). */
+static void wp81_draw_spotify(struct zt_server *server, struct tile *t,
+		const float base_m[16], float alpha) {
+	struct wp81_cell *cell = &server->mr_cells[0];
+	if (cell->pending_swap && !animating(server, &cell->flip) && !animating(server, &cell->slide)) {
+		cell->front = cell->back;
+		cell->flip = 0.0f;
+		cell->slide = 0.0f;
+		cell->pending_swap = false;
+	}
+	int draw_idx = cell->front;
+	if (draw_idx < 0 || draw_idx >= server->spotify_n || !server->spotify_art[draw_idx].tex) {
+		draw_idx = server->spotify_n > 0 ? 0 : -1;
+	}
+	if (draw_idx >= 0 && draw_idx < server->spotify_n && server->spotify_art[draw_idx].tex) {
+		struct zt_layer *l = &server->spotify_art[draw_idx];
+		float cm[16];
+		memcpy(cm, base_m, sizeof(cm));
+		mat_translate(cm, (float)(-t->w * 0.5), (float)(-t->h * 0.5));
+		mat_scale(cm, (float)t->w, (float)t->h);
+		/* Exact center aspect-fill crop: zero stretching, zero tiling */
+		float tex_ar = (float)l->pw / (float)l->ph;
+		float tile_ar = (float)t->w / (float)t->h;
+		float uw = 1.0f, vh = 1.0f;
+		if (tex_ar > tile_ar) {
+			uw = tile_ar / tex_ar;
+		} else {
+			vh = tex_ar / tile_ar;
+		}
+		float u0 = (1.0f - uw) * 0.5f;
+		float v0 = (1.0f - vh) * 0.5f;
+		server->uv_off[0] = u0;
+		server->uv_off[1] = v0;
+		bool prev_mip = server->quad_mip;
+		server->quad_mip = l->mip;
+		/* Native RGBA pixels (swap_rb = false) */
+		quad(server, GL_TEXTURE_2D, l->tex, cm, alpha, false, true, uw, vh);
+		server->quad_mip = prev_mip;
+		server->uv_off[0] = server->uv_off[1] = 0.0f;
+	} else if (server->people_shade_tex[0]) {
+		float cm[16];
+		memcpy(cm, base_m, sizeof(cm));
+		mat_translate(cm, (float)(-t->w * 0.5), (float)(-t->h * 0.5));
+		mat_scale(cm, (float)t->w, (float)t->h);
+		quad(server, GL_TEXTURE_2D, server->people_shade_tex[0], cm, alpha, true, false, 1.0f, 1.0f);
+	}
+	/* Subtle bottom vignette gradient (pre-baked in draw_start / live_tick) */
+	GLuint vtex = server->vignette_tex;
+	if (vtex) {
+		float vm[16];
+		memcpy(vm, base_m, sizeof(vm));
+		mat_translate(vm, (float)(-t->w * 0.5), (float)(-t->h * 0.5));
+		mat_scale(vm, (float)t->w, (float)t->h);
+		quad(server, GL_TEXTURE_2D, vtex, vm, alpha, true, false, 1.0f, 1.0f);
+	}
+	/* Animated Track / Artist overlay slides up cleanly during playback */
+	if (t->media_layer.tex && t->mr_overlay > 0.01f) {
+		float h = (float)t->media_layer.h;
+		float slide_y = (1.0f - t->mr_overlay) * 14.0f;
+		float mm[16];
+		memcpy(mm, base_m, sizeof(mm));
+		mat_translate(mm, (float)(-t->w * 0.5), (float)(-t->h * 0.5) + slide_y);
+		mat_scale(mm, (float)t->w, h);
+		quad(server, GL_TEXTURE_2D, t->media_layer.tex, mm, alpha * t->mr_overlay, true, false,
+			(float)t->media_layer.pw / t->media_layer.tw,
+			(float)t->media_layer.ph / t->media_layer.th);
+	}
+	/* Bottom-left Spotify monochrome icon + title */
+	if (t->label_layer.tex) {
+		float lm[16];
+		memcpy(lm, base_m, sizeof(lm));
+		mat_translate(lm, (float)(-t->w * 0.5), (float)(t->h * 0.5) - 34.0f);
+		mat_scale(lm, (float)t->w, 34.0f);
+		quad(server, GL_TEXTURE_2D, t->label_layer.tex, lm, alpha, true, false,
+			(float)t->label_layer.pw / t->label_layer.tw,
+			(float)t->label_layer.ph / t->label_layer.th);
+	}
+}
+
+/* Returns true if specialized GPU renderer handled the tile's faces. */
+static bool wp81_draw_tile_special(struct zt_server *server, struct tile *t,
+		const float base_m[16], float alpha) {
+	if (t->size != TILE_SMALL && t->kind == TK_PEOPLE) {
+		float fm[16];
+		memcpy(fm, base_m, sizeof(fm));
+		mat_translate(fm, (float)(-t->w / 2), (float)(-t->h / 2));
+		mat_scale(fm, (float)t->w, (float)t->h);
+		wall_under(server, fm, t->x, t->y, t->w, t->h, alpha);
+		wp81_draw_people(server, t, base_m, alpha);
+		return true;
+	}
+	if (t->size != TILE_SMALL && t->kind == TK_SPOTIFY) {
+		float fm[16];
+		memcpy(fm, base_m, sizeof(fm));
+		mat_translate(fm, (float)(-t->w / 2), (float)(-t->h / 2));
+		mat_scale(fm, (float)t->w, (float)t->h);
+		wall_under(server, fm, t->x, t->y, t->w, t->h, alpha);
+		wp81_draw_spotify(server, t, base_m, alpha);
+		return true;
+	}
+	return false;
+}
+
 static void draw_start(struct zt_server *server) {
+	if (!server->live_started) {
+		server->live_started = true;
+		wp81_notifs_load(server);
+		live_read(server);
+		tiles_sync_notifs(server);
+	}
+	if (!retro_on(server)) {
+		people_shades_ensure(server);
+		(void)wp81_vignette_get(server);
+		if (!server->people_loaded) {
+			people_photos_load(server);
+		}
+		if (!server->spotify_loaded) {
+			spotify_art_load_cache(server);
+		}
+	}
 	for (int i = 0; i < server->n_tiles; i++) {
 		draw_tile(server, i);
-		/* a signal that came before the screen was known: its back too */
-		if (server->tiles[i].live && server->tiles[i].size != TILE_SMALL && !server->tiles[i].back_layer.tex &&
+		if (tile_has_back(&server->tiles[i]) && !server->tiles[i].back_layer.tex &&
 				!retro_on(server)) {
 			draw_tile_back(server, i);
 		}
@@ -8087,9 +10851,10 @@ static void status_row(struct zt_server *server, cairo_t *cr, bool details, bool
 	 * about 6.8 % of the screen's width and 2.8 % of it high, and the clock's
 	 * digits are as tall as the battery. */
 	const double cell = round(server->width * 0.032 * 2) / 2;	/* battery cell height */
-	const double right = server->width - 14;			/* Start's own side margin */
+	const double margin = server->status_margin;			/* rounded-corner safe inset */
+	const double right = server->width - margin;
 	const double base = (STATUS_H + cell) / 2;	/* the baseline everything stands on */
-	double x = 14;
+	double x = margin;
 	const double arrow = cell * 0.4;
 	/* the mobile network first: an aeroplane with the radio off, else the
 	 * bars, and beside them what kind of data there is (4G, H+, H, 3G, E, G).
@@ -8359,7 +11124,7 @@ static void status_row(struct zt_server *server, cairo_t *cr, bool details, bool
 			strcmp(server->cell_sim, "ready") != 0 ? "No SIM" :
 			server->cell_operator[0] ? server->cell_operator :
 			strcmp(server->cell_reg, "searching") == 0 ? "Searching..." : "No service";
-		draw_text(cr, sim, FONT_REGULAR, size, 14, y, 0, 0, false);
+		draw_text(cr, sim, FONT_REGULAR, size, margin, y, 0, 0, false);
 	}
 }
 
@@ -8847,6 +11612,10 @@ static void draw_lock_clock(struct zt_server *server) {
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	strftime(line, sizeof(line), "%H:%M", &tm);
 	draw_text(cr, line, FONT_LIGHT, 92, 16, H - 268, 0, 0, false);
+	if (server->alarm_soon) {
+		double cw = text_width(line, FONT_LIGHT, 92);
+		draw_twin_bell_icon(cr, 16 + cw + 18, H - 268 + 34, 24);
+	}
 	strftime(line, sizeof(line), "%A", &tm);
 	draw_text(cr, line, FONT_SEMILIGHT, 30, 20, H - 156, 0, 0, false);
 	strftime(line, sizeof(line), "%B %-d", &tm);
@@ -9022,7 +11791,7 @@ static void draw_lock(struct zt_server *server) {
 /* The system sounds (sounds/ztos-sounds.c plays them, indices as its
  * files[]): Windows Phone's own, from its sound kit. */
 enum ui_sound { UIS_KEY, UIS_SPACE, UIS_FUNCTION, UIS_LOCK, UIS_UNLOCK, UIS_NOTIFY,
-	UIS_COPY, UIS_MENU, UIS_BATTERY_LOW, UIS_PIP };
+	UIS_COPY, UIS_MENU, UIS_BATTERY_LOW, UIS_PIP, UIS_CHARGING = 22 };
 
 /* Played at the ring volume, and not at all with it at zero. */
 static void ui_sound(struct zt_server *server, enum ui_sound sound) {
@@ -9112,8 +11881,40 @@ static bool bt_state_read(struct zt_server *server) {
 }
 
 static void draw_volume(struct zt_server *server);
+static bool volume_visible(const struct zt_server *server);
+static double volume_target_h(const struct zt_server *server);
 static void outputs_refresh(void);
 static int volume_hide(void *data);
+static bool volume_outputs_changed(struct zt_server *server);
+
+static void net_tick_bt_check(struct zt_server *server, bool bt_changed) {
+	if (server->volume_bt_open && server->locked) {
+		server->volume_bt_open = false;
+		if (volume_visible(server)) {
+			draw_volume(server);
+			if (!animating(server, &server->volume_reveal_h)) {
+				server->volume_reveal_h = (float)volume_target_h(server);
+			}
+			damage(server);
+		}
+		return;
+	}
+	if (!volume_visible(server)) return;
+	bool outs_changed = false;
+	if (bt_changed) {
+		outputs_refresh();	/* (it may have come or gone: seen at the next look) */
+	} else if (server->volume_bt_open) {
+		outs_changed = volume_outputs_changed(server);
+	}
+	if ((bt_changed || outs_changed) &&
+			(server->volume_trans_mode == VOL_TRANS_NONE || server->volume_trans_settled)) {
+		draw_volume(server);
+		if (!animating(server, &server->volume_reveal_h)) {
+			server->volume_reveal_h = (float)volume_target_h(server);
+		}
+		damage(server);
+	}
+}
 static int net_tick(void *data) {
 	struct zt_server *server = data;
 	if (!server->screen_on || server->width == 0) {
@@ -9161,13 +11962,7 @@ static int net_tick(void *data) {
 	if (bt_changed) {
 		redraw = true;
 	}
-	if (server->volume_open && server->locked) {
-		volume_hide(server);
-	} else if (server->volume_open || (bt_changed && server->volume_y > -10.0f)) {
-		if (bt_changed) outputs_refresh();	/* (it may have come or gone: seen at the next look) */
-		draw_volume(server);
-		damage(server);
-	}
+	net_tick_bt_check(server, bt_changed);
 	live_tick(server);
 	if (server->bt_streaming) {
 		server->bt_blink = !server->bt_blink;
@@ -9181,6 +11976,14 @@ static int net_tick(void *data) {
 	if (!charging && battery >= 0 && server->battery_level > battery &&
 	    ((server->battery_level > 15 && battery <= 15) || (server->battery_level > 5 && battery <= 5))) {
 		ui_sound(server, UIS_BATTERY_LOW);
+	}
+	/* charger plug-in edge only (false -> true) with 2s debounce: play charging chime once */
+	if (charging && !server->charging) {
+		uint32_t cnow = now_ms();
+		if (!server->last_charging_sound_ms || cnow - server->last_charging_sound_ms >= 2000) {
+			server->last_charging_sound_ms = cnow;
+			ui_sound(server, UIS_CHARGING);
+		}
 	}
 	if (charging != server->charging || (battery >= 0 && battery != server->battery_level)) {
 		server->charging = charging;
@@ -9216,6 +12019,29 @@ static int clock_tick(void *data) {
 		}
 		if (server->shade_open || server->shade_h > 0.1f) {
 			draw_shade(server);
+		}
+		/* Keep WP 8.1 Clock & Calendar tiles exact on the minute (0 idle polling). */
+		if (!retro_on(server)) {
+			time_t now_t = time(NULL);
+			struct tm tm;
+			localtime_r(&now_t, &tm);
+			for (int i = 0; i < server->n_tiles; i++) {
+				struct tile *t = &server->tiles[i];
+				if ((t->kind == TK_CLOCK && t->clock_min != tm.tm_min) ||
+						(t->kind == TK_CALENDAR && t->cal_day != tm.tm_mday)) {
+					if (tile_on_screen(server, t)) {
+						draw_tile(server, i);
+						if (t->back_layer.tex && t->flip > 90.0f) {
+							draw_tile_back(server, i);
+						} else if (t->kind == TK_CALENDAR) {
+							t->back_stale = true;
+						}
+					} else {
+						t->front_stale = true;
+						if (t->kind == TK_CALENDAR) t->back_stale = true;
+					}
+				}
+			}
 		}
 	}
 	time_t now = time(NULL);
@@ -9783,6 +12609,31 @@ static void load_logo(struct zt_server *server) {
 	}
 }
 
+static void draw_wp81_logo(cairo_t *cr, double cx, double cy, double sz) {
+	const double s = sz / 87.600;
+	cairo_save(cr);
+	cairo_translate(cr, cx - 87.314 * s / 2.0, cy - sz / 2.0);
+	cairo_scale(cr, s, s);
+	/* Top-Left */
+	cairo_move_to(cr, 0.000, 12.402); cairo_line_to(cr, 35.687, 7.542);
+	cairo_line_to(cr, 35.703, 41.964); cairo_line_to(cr, 0.000, 42.167);
+	cairo_close_path(cr);
+	/* Top-Right */
+	cairo_move_to(cr, 39.996, 6.906); cairo_line_to(cr, 87.314, 0.000);
+	cairo_line_to(cr, 87.314, 41.527); cairo_line_to(cr, 39.996, 41.903);
+	cairo_close_path(cr);
+	/* Bottom-Left */
+	cairo_move_to(cr, 0.000, 45.747); cairo_line_to(cr, 35.672, 45.996);
+	cairo_line_to(cr, 35.672, 80.422); cairo_line_to(cr, 0.000, 75.535);
+	cairo_close_path(cr);
+	/* Bottom-Right */
+	cairo_move_to(cr, 39.996, 46.235); cairo_line_to(cr, 87.314, 46.565);
+	cairo_line_to(cr, 87.314, 87.600); cairo_line_to(cr, 39.996, 80.908);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
 static void draw_nav(struct zt_server *server) {
 	if (NAV_H == 0) {
 		return;
@@ -9827,10 +12678,7 @@ static void draw_nav(struct zt_server *server) {
 			} else if (server->nav_center_icon == 2) {
 				cairo_rectangle(cr, cx - 9, cy - 9, 18, 18); cairo_fill(cr);
 			} else if (server->nav_center_icon == 3) {
-				cairo_rectangle(cr, cx - 10, cy - 10, 9, 9); cairo_fill(cr);
-				cairo_rectangle(cr, cx + 1, cy - 10, 9, 9); cairo_fill(cr);
-				cairo_rectangle(cr, cx - 10, cy + 1, 9, 9); cairo_fill(cr);
-				cairo_rectangle(cr, cx + 1, cy + 1, 9, 9); cairo_fill(cr);
+				draw_wp81_logo(cr, cx, cy, 20.0);
 			} else if (server->nav_center_icon == 4) {
 				cairo_arc(cr, cx, cy, 9, 0, 2 * M_PI); cairo_fill(cr);
 			} else {
@@ -9848,25 +12696,38 @@ static void draw_nav(struct zt_server *server) {
 	zt_buffer_show(server, &server->nav_layer, buffer, cr, server->width, NAV_H);
 }
 
-/* points per SVG unit: the logo (73.65 x 68.49) at about a third of the screen's width */
-#define BOOT_LOGO_SCALE	1.6f
+/* WP 8.1 logo (87.314 x 87.600) rendered at 112 pt tall, matching ztos-splash */
+#define BOOT_LOGO_SCALE	(112.0f / 87.600f)
 
 static void perf_tell(const char *command);
 
 static void boot_logo_prepare(struct zt_server *server) {
 	if (!server->boot_logo_tiles[0].tex) {
 		for (int i = 0; i < 2; i++) {
-			const double x0 = i ? 23.23 : 0.0, y0 = i ? 0.0 : 10.87;
-			const double x1 = i ? 73.65 : 46.47, y1 = i ? 68.49 : 65.35;
+			const double x0 = i ? 39.996 : 0.0, y0 = i ? 0.0 : 7.542;
+			const double x1 = i ? 87.314 : 35.703, y1 = i ? 87.600 : 80.422;
 			const double scale = BOOT_LOGO_SCALE;
 			double w = (x1 - x0) * scale, h = (y1 - y0) * scale;
 			cairo_t *cr;
 			struct zt_buffer *b = zt_buffer_create(server, w, h, &cr);
-			set_rgb(cr, shell_fg_color(server));	/* the logo in the theme's ink */
+			cairo_set_source_rgb(cr, 0.0, 188.0 / 255.0, 242.0 / 255.0);
 			cairo_scale(cr, scale, scale);
-			if (!i) { cairo_move_to(cr,46.47-x0,10.87-y0); cairo_line_to(cr,0-x0,18.23-y0); cairo_line_to(cr,0-x0,65.35-y0); }
-			else { cairo_move_to(cr,73.65-x0,68.49-y0); cairo_line_to(cr,23.23-x0,61.63-y0); cairo_line_to(cr,73.64-x0,0-y0); }
-			cairo_close_path(cr); cairo_fill(cr);
+			if (!i) {
+				cairo_move_to(cr, 0.000 - x0, 12.402 - y0); cairo_line_to(cr, 35.687 - x0, 7.542 - y0);
+				cairo_line_to(cr, 35.703 - x0, 41.964 - y0); cairo_line_to(cr, 0.000 - x0, 42.167 - y0);
+				cairo_close_path(cr);
+				cairo_move_to(cr, 0.000 - x0, 45.747 - y0); cairo_line_to(cr, 35.672 - x0, 45.996 - y0);
+				cairo_line_to(cr, 35.672 - x0, 80.422 - y0); cairo_line_to(cr, 0.000 - x0, 75.535 - y0);
+				cairo_close_path(cr);
+			} else {
+				cairo_move_to(cr, 39.996 - x0, 6.906 - y0); cairo_line_to(cr, 87.314 - x0, 0.000 - y0);
+				cairo_line_to(cr, 87.314 - x0, 41.527 - y0); cairo_line_to(cr, 39.996 - x0, 41.903 - y0);
+				cairo_close_path(cr);
+				cairo_move_to(cr, 39.996 - x0, 46.235 - y0); cairo_line_to(cr, 87.314 - x0, 46.565 - y0);
+				cairo_line_to(cr, 87.314 - x0, 87.600 - y0); cairo_line_to(cr, 39.996 - x0, 80.908 - y0);
+				cairo_close_path(cr);
+			}
+			cairo_fill(cr);
 			zt_buffer_show(server, &server->boot_logo_tiles[i], b, cr, w, h);
 		}
 	}
@@ -9908,9 +12769,9 @@ static void draw_splash(struct zt_server *server) {
 		free(buf);
 		dm_screen_finish(&field);
 	} else {
-		/* Plain ztOS logo: thin text in the theme's ink on its background */
-		set_rgb(cr, shell_fg_color(server));
-		draw_text(cr, "ztOS", FONT_LIGHT, 56.0, 0, 0, server->width, server->height, true);
+		/* Windows Phone 8.1 cyan splash logo, matching ztos-splash */
+		cairo_set_source_rgb(cr, 0.0, 188.0 / 255.0, 242.0 / 255.0);
+		draw_wp81_logo(cr, server->width / 2.0, server->height / 2.0, 112.0);
 	}
 
 	zt_buffer_show(server, &server->splash_layer, buffer, cr, server->width, server->height);
@@ -10484,78 +13345,494 @@ static int boot_check_sensorhub(void *data) {
 	return 0;
 }
 
-/* ---- on-screen keyboard: layout and drawing ------------------------------ */
+/* ---- on-screen keyboard: WP 8.1 layout, EN/AR, popups & drawing ---------- */
 
-/* A key row's height: the config's, and in landscape no more than
- * OSK_LAND_KEY_H, so that the keyboard leaves room in a view 360 points tall */
+/* Exact WP 8.1 palette (Dark theme + clean Light theme inversion) */
+#define OSK_DARK_BG		0x1F1F1F
+#define OSK_DARK_KEY		0x424242
+#define OSK_DARK_FG		0xFFFFFF
+#define OSK_LIGHT_BG		0xDFDFDF
+#define OSK_LIGHT_KEY		0xFFFFFF
+#define OSK_LIGHT_FG		0x000000
+#define OSK_HOLD_MS		400	/* hold spacebar EN<->AR / long-press alternates */
+#define OSK_CAPS_TAP_MS		350	/* double-tap Shift for Caps Lock */
+
+/* A key row's stride height (includes vertical gutter): the config's, and in
+ * landscape no more than OSK_LAND_KEY_H. At default 56pt on 1080p (scale 2.7),
+ * keycap height is 51.9pt (140px) vs 35.7pt (96px) width => 1:1.456 W:H ratio. */
 #define OSK_LAND_KEY_H	38
 static int osk_key_h(struct zt_server *server) {
 	return server->orient % 180 && server->key_height > OSK_LAND_KEY_H ? OSK_LAND_KEY_H : server->key_height;
 }
 
+/* Uniform gutter (~11px at 1080p) and outer L/R margin (~9px at 1080p), scaled from area_w */
+static double osk_gap(struct zt_server *server) {
+	return area_w(server) * 11.0 / 1080.0;
+}
+
+static double osk_margin(struct zt_server *server) {
+	return area_w(server) * 9.0 / 1080.0;
+}
+
+/* Reserved flush top suggestion strip (~110px at 1080p, solid #1F1F1F) for WORKER 3 */
+static double osk_strip_h(struct zt_server *server) {
+	if (server->auth_active) return 0;
+	return server->orient % 180 ? 28.0 : round(area_w(server) * 110.0 / 1080.0);
+}
+
+/* ---- Offline EN/AR suggestion bar (WP 8.1, STRICT NO-AUTOCOMPLETE) ------- */
+static int osk_suggest_lang(const struct zt_server *server) {
+	return server->osk_lang == OSK_LANG_AR ? OSK_SUGGEST_LANG_AR : OSK_SUGGEST_LANG_EN;
+}
+
+static void osk_suggest_update(struct zt_server *server) {
+	server->osk_suggest_scroll = 0;
+	server->osk_suggest_pressed = -1;
+	if (!server->suggest_eng || server->auth_active || server->osk_emoji || server->hyper ||
+			(!server->shown && server->searching)) {
+		server->osk_suggest_count = 0;
+		return;
+	}
+	server->osk_suggest_count = osk_suggest_query(server->suggest_eng,
+		osk_suggest_lang(server), server->prev_word, server->key_prefix,
+		server->osk_suggest, OSK_SUGGEST_MAX);
+}
+
+static int utf8_decode_one(const char *s, uint32_t *out_cp);
+
+static bool osk_is_emoji_chip(const char *s) {
+	if (!s || !s[0]) return false;
+	uint32_t cp = 0;
+	utf8_decode_one(s, &cp);
+	return cp >= 0x2000 && !(cp >= 0x0600 && cp <= 0x06FF);
+}
+
+static void osk_prev_commit_verbatim(struct zt_server *server, bool is_sentence_break) {
+	if (server->key_prefix[0]) {
+		bool skip_learn = (strchr(server->key_prefix, ':') != NULL ||
+			strchr(server->key_prefix, '_') != NULL ||
+			strchr(server->key_prefix, '+') != NULL ||
+			osk_is_emoji_chip(server->key_prefix));
+		if (server->suggest_eng && !server->auth_active && !skip_learn) {
+			osk_suggest_learn(server->suggest_eng, osk_suggest_lang(server),
+				server->prev_word, server->key_prefix);
+		}
+		if (is_sentence_break) {
+			server->prev_word[0] = 0;
+		} else if (!skip_learn) {
+			snprintf(server->prev_word, sizeof(server->prev_word), "%s", server->key_prefix);
+		} else {
+			server->prev_word[0] = 0;
+		}
+		server->key_prefix[0] = 0;
+	} else if (is_sentence_break) {
+		server->prev_word[0] = 0;
+	}
+}
+
+static struct zt_text_input *osk_active_text_input(struct zt_server *server);
+static bool osk_commit_utf8(struct zt_server *server, const char *utf8);
+static void osk_delete_chars(struct zt_server *server, int n_chars, int n_bytes);
+static void vkbd_send(struct zt_server *server, uint32_t keycode, bool shift);
+static void osk_layout(struct zt_server *server);
+static void draw_osk(struct zt_server *server);
+
+static int utf8_count_codepoints(const char *s) {
+	int n = 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		if ((*p & 0xC0) != 0x80) n++;
+	}
+	return n;
+}
+
+static void osk_suggest_accept(struct zt_server *server, int slot) {
+	if (slot < 0 || slot >= server->osk_suggest_count || !server->osk_suggest[slot][0]) return;
+	char word[OSK_SUGGEST_WORD_SZ];
+	snprintf(word, sizeof(word), "%s", server->osk_suggest[slot]);
+
+	int n_bytes = (int)strlen(server->key_prefix);
+	int n_chars = utf8_count_codepoints(server->key_prefix);
+	char commit_buf[OSK_SUGGEST_WORD_SZ + 2];
+	snprintf(commit_buf, sizeof(commit_buf), "%s ", word);
+	struct zt_text_input *ti = osk_active_text_input(server);
+	if (ti) {
+		/* Atomic text-input-v3 replace: delete_surrounding_text applies BEFORE
+		 * commit_string on done(), avoiding async KEY_BACKSPACE reorder races. */
+		if (n_bytes > 0) {
+			wlr_text_input_v3_send_delete_surrounding_text(ti->input, (uint32_t)n_bytes, 0);
+		}
+		wlr_text_input_v3_send_commit_string(ti->input, commit_buf);
+		wlr_text_input_v3_send_done(ti->input);
+	} else {
+		if (n_chars > 0 || n_bytes > 0) {
+			osk_delete_chars(server, n_chars, n_bytes);
+		}
+		if (!osk_commit_utf8(server, commit_buf)) {
+			vkbd_send(server, KEY_SPACE, false);
+		}
+	}
+
+	bool is_emoji = osk_is_emoji_chip(word);
+	if (server->suggest_eng && !server->auth_active && !is_emoji) {
+		osk_suggest_learn(server->suggest_eng, osk_suggest_lang(server),
+			server->prev_word, word);
+	}
+	if (!is_emoji) snprintf(server->prev_word, sizeof(server->prev_word), "%s", word);
+	server->key_prefix[0] = 0;
+	server->osk_suggest_pressed = -1;
+	hap(server, HAP_TICK, HG_KEYS);
+	osk_suggest_update(server);
+}
+
+static double osk_suggest_measure_w(cairo_t *cr, const char *text, double size) {
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *desc = pango_font_description_from_string(FONT_OSK);
+	pango_font_description_set_absolute_size(desc, size * PANGO_SCALE);
+	pango_layout_set_font_description(layout, desc);
+	pango_layout_set_auto_dir(layout, TRUE);
+	pango_layout_set_text(layout, text, -1);
+	int tw = 0, th = 0;
+	pango_layout_get_pixel_size(layout, &tw, &th);
+	pango_font_description_free(desc);
+	g_object_unref(layout);
+	return (double)tw;
+}
+
+static void osk_suggest_draw(struct zt_server *server, cairo_t *cr, double strip_h) {
+	if (strip_h <= 0) return;
+	double aw = area_w(server);
+	bool light = shell_light(server);
+	/* Solid flat #1F1F1F (or #DFDFDF in light theme), zero dividers, zero borders */
+	set_rgb(cr, light ? OSK_LIGHT_BG : OSK_DARK_BG);
+	cairo_rectangle(cr, 0, 0, aw, strip_h);
+	cairo_fill(cr);
+	int n = server->osk_suggest_count;
+	if (n <= 0) { server->osk_suggest_content_w = 0; return; }
+	if (n > OSK_SUGGEST_MAX) n = OSK_SUGGEST_MAX;
+
+	bool rtl = (server->osk_lang == OSK_LANG_AR);
+	double fsz = rtl ? 16.5 : 15.5;
+	double pad_x = 20.0;     /* generous horizontal padding inside each chip */
+	double edge_pad = 10.0;  /* outer strip margin */
+
+	double widths[OSK_SUGGEST_MAX];
+	double fsizes[OSK_SUGGEST_MAX];
+	double total_w = edge_pad * 2.0;
+	for (int i = 0; i < n; i++) {
+		bool emo = osk_is_emoji_chip(server->osk_suggest[i]);
+		double cfsz = emo ? (rtl ? 22.0 : 22.0) : fsz;
+		double tw = osk_suggest_measure_w(cr, server->osk_suggest[i], cfsz);
+		double min_w = emo ? 80.0 : 72.0;
+		double cw = tw + pad_x * 2.0;
+		if (cw < min_w) cw = min_w;
+		fsizes[i] = cfsz;
+		widths[i] = cw;
+		total_w += cw;
+	}
+	server->osk_suggest_content_w = total_w;
+	double max_scroll = total_w > aw ? (total_w - aw) : 0.0;
+	if (server->osk_suggest_scroll < 0) server->osk_suggest_scroll = 0;
+	if (server->osk_suggest_scroll > max_scroll) server->osk_suggest_scroll = max_scroll;
+
+	cairo_save(cr);
+	cairo_rectangle(cr, 0, 0, aw, strip_h);
+	cairo_clip(cr);
+
+	if (rtl) {
+		double rx = aw - edge_pad + server->osk_suggest_scroll;
+		for (int i = 0; i < n; i++) {
+			double x1 = rx;
+			double x0 = rx - widths[i];
+			server->osk_suggest_x0[i] = x0;
+			server->osk_suggest_x1[i] = x1;
+			rx = x0;
+			if (x1 < 0 || x0 > aw) continue;
+			if (i == server->osk_suggest_pressed) {
+				/* WP 8.1 active/tap highlight: full-height sharp 0px solid #FFFFFF + #000000 */
+				if (light) cairo_set_source_rgb(cr, 0, 0, 0);
+				else cairo_set_source_rgb(cr, 1, 1, 1);
+				cairo_rectangle(cr, floor(x0), 0, ceil(widths[i]), strip_h);
+				cairo_fill(cr);
+				if (light) cairo_set_source_rgb(cr, 1, 1, 1);
+				else cairo_set_source_rgb(cr, 0, 0, 0);
+			} else {
+				set_rgb(cr, light ? OSK_LIGHT_FG : OSK_DARK_FG);
+			}
+			draw_text(cr, server->osk_suggest[i], FONT_OSK, fsizes[i], x0, 0, widths[i], strip_h, true);
+		}
+	} else {
+		double lx = edge_pad - server->osk_suggest_scroll;
+		for (int i = 0; i < n; i++) {
+			double x0 = lx;
+			double x1 = lx + widths[i];
+			server->osk_suggest_x0[i] = x0;
+			server->osk_suggest_x1[i] = x1;
+			lx = x1;
+			if (x1 < 0 || x0 > aw) continue;
+			if (i == server->osk_suggest_pressed) {
+				/* WP 8.1 active/tap highlight: full-height sharp 0px solid #FFFFFF + #000000 */
+				if (light) cairo_set_source_rgb(cr, 0, 0, 0);
+				else cairo_set_source_rgb(cr, 1, 1, 1);
+				cairo_rectangle(cr, floor(x0), 0, ceil(widths[i]), strip_h);
+				cairo_fill(cr);
+				if (light) cairo_set_source_rgb(cr, 1, 1, 1);
+				else cairo_set_source_rgb(cr, 0, 0, 0);
+			} else {
+				set_rgb(cr, light ? OSK_LIGHT_FG : OSK_DARK_FG);
+			}
+			draw_text(cr, server->osk_suggest[i], FONT_OSK, fsizes[i], x0, 0, widths[i], strip_h, true);
+		}
+	}
+	cairo_restore(cr);
+}
+
+static int osk_suggest_hit(const struct zt_server *server, double lx) {
+	int n = server->osk_suggest_count;
+	if (n <= 0) return -1;
+	if (n > OSK_SUGGEST_MAX) n = OSK_SUGGEST_MAX;
+	for (int i = 0; i < n; i++) {
+		if (lx >= server->osk_suggest_x0[i] && lx < server->osk_suggest_x1[i])
+			return i;
+	}
+	return -1;
+}
+
+static bool osk_suggest_down(struct zt_server *server, double lx, double ly) {
+	double sh = osk_strip_h(server);
+	if (sh <= 0 || ly < 0 || ly >= sh) return false;
+	server->osk_suggest_down_x = lx;
+	server->osk_suggest_scroll0 = server->osk_suggest_scroll;
+	server->osk_suggest_dragging = false;
+	server->osk_suggest_pressed = osk_suggest_hit(server, lx);
+	return true;
+}
+
+static void osk_suggest_motion(struct zt_server *server, double lx) {
+	double dx = lx - server->osk_suggest_down_x;
+	if (!server->osk_suggest_dragging && fabs(dx) > 8.0) {
+		server->osk_suggest_dragging = true;
+		server->osk_suggest_pressed = -1;
+	}
+	if (server->osk_suggest_dragging) {
+		double aw = area_w(server);
+		double max_s = server->osk_suggest_content_w > aw ? (server->osk_suggest_content_w - aw) : 0.0;
+		double ns = (server->osk_lang == OSK_LANG_AR)
+			? (server->osk_suggest_scroll0 + dx)
+			: (server->osk_suggest_scroll0 - dx);
+		if (ns < 0) ns = 0;
+		if (ns > max_s) ns = max_s;
+		server->osk_suggest_scroll = ns;
+		if (server->osk_visible) draw_osk(server);
+	}
+}
+
+static void osk_suggest_up(struct zt_server *server, double lx, bool cancelled) {
+	int slot = server->osk_suggest_pressed;
+	bool dragged = server->osk_suggest_dragging;
+	server->osk_suggest_pressed = -1;
+	server->osk_suggest_dragging = false;
+	if (!cancelled && !dragged && slot >= 0 && slot < server->osk_suggest_count) {
+		int hit = osk_suggest_hit(server, lx);
+		if (hit == slot) osk_suggest_accept(server, slot);
+	}
+	if (server->osk_visible) draw_osk(server);
+}
+
+/* ---- UTF-8 helpers ------------------------------------------------------- */
+static int utf8_decode_one(const char *s, uint32_t *out_cp) {
+	const unsigned char *p = (const unsigned char *)s;
+	if (!p[0]) return 0;
+	if (p[0] < 0x80) { *out_cp = p[0]; return 1; }
+	if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+		*out_cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+		return 2;
+	}
+	if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+		*out_cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+		return 3;
+	}
+	if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+		*out_cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+			((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+		return 4;
+	}
+	*out_cp = p[0];
+	return 1;
+}
+
+static bool osk_is_ascii_lower(const char *s) {
+	return s && s[0] >= 'a' && s[0] <= 'z' && s[1] == 0;
+}
+
+static bool osk_is_single_char(const char *s) {
+	if (!s || !s[0]) return false;
+	uint32_t cp = 0;
+	int len = utf8_decode_one(s, &cp);
+	return len > 0 && s[len] == 0;
+}
+
+static bool osk_is_baseline_punct(const struct osk_key *key) {
+	if (!key->label) return false;
+	return strcmp(key->label, ",") == 0 || strcmp(key->label, ".") == 0 ||
+		strcmp(key->label, "\xD8\x8C") == 0; /* Arabic comma ، */
+}
+
+static bool osk_shift_active(struct zt_server *server) {
+	return server->osk_shift || server->osk_caps_lock;
+}
+
+static void osk_prefix_pop(struct zt_server *server) {
+	size_t n = strlen(server->key_prefix);
+	while (n > 0 && ((unsigned char)server->key_prefix[n - 1] & 0xC0) == 0x80) n--;
+	if (n > 0) server->key_prefix[n - 1] = 0;
+}
+
+static void osk_prefix_push(struct zt_server *server, const char *utf8) {
+	if (!utf8 || !utf8[0]) { server->key_prefix[0] = 0; return; }
+	uint32_t cp = 0;
+	int len = utf8_decode_one(utf8, &cp);
+	bool is_word = (len > 0 && utf8[len] == 0 &&
+		((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+		 (cp >= '0' && cp <= '9') || cp == '\'' || cp == ':' || cp == '_' || cp == '+' || cp == '-' ||
+		 (cp >= 0x0621 && cp <= 0x064A) || (cp >= 0x064B && cp <= 0x0652) || cp == 0x0671)) ||
+		strcmp(utf8, "\xD9\x84\xD8\xA7") == 0; /* Arabic لا */
+	if (!is_word) { server->key_prefix[0] = 0; return; }
+	if (cp == ':') server->key_prefix[0] = 0;
+	size_t n = strlen(server->key_prefix), add = strlen(utf8);
+	if (n + add < sizeof(server->key_prefix)) {
+		memcpy(server->key_prefix + n, utf8, add + 1);
+	}
+}
+
+/* ---- Long-press alternate character popups (EN + AR) --------------------- */
+static const char *const ALTS_A[] = { "à", "á", "â", "ä", "ã", "å", "æ" };
+static const char *const ALTS_C[] = { "ç", "ć", "č" };
+static const char *const ALTS_E[] = { "è", "é", "ê", "ë", "ē" };
+static const char *const ALTS_I[] = { "ì", "í", "î", "ï", "ī" };
+static const char *const ALTS_N[] = { "ñ", "ń" };
+static const char *const ALTS_O[] = { "ò", "ó", "ô", "ö", "õ", "ø", "œ" };
+static const char *const ALTS_S[] = { "ß", "ś", "š" };
+static const char *const ALTS_U[] = { "ù", "ú", "û", "ü", "ū" };
+static const char *const ALTS_Y[] = { "ý", "ÿ" };
+static const char *const ALTS_Z[] = { "ž", "ź", "ż" };
+static const char *const ALTS_DOT_EN[] = { ",", "?", "!", ";", ":", "'", "\"", "-", "@" };
+static const char *const ALTS_COMMA_EN[] = { ".", "?", "!", "'", "\"" };
+
+static const char *const ALTS_AR_ALEF[] = { "أ", "إ", "آ", "ى", "ٱ" };
+static const char *const ALTS_AR_HEH[]  = { "ة" };
+static const char *const ALTS_AR_TEH[]  = { "ة" };
+static const char *const ALTS_AR_YEH[]  = { "ى", "ئ" };
+static const char *const ALTS_AR_WAW[]  = { "ؤ" };
+static const char *const ALTS_AR_LAM[]  = { "لا", "لأ", "لإ", "لآ" };
+static const char *const ALTS_AR_HAMZ[] = { "ئ", "ؤ", "أ", "إ", "آ" };
+static const char *const ALTS_AR_DAL[]  = { "ذ" };
+static const char *const ALTS_AR_KAF[]  = { "گ" };
+static const char *const ALTS_AR_BEH[]  = { "پ" };
+static const char *const ALTS_AR_JEEM[] = { "چ" };
+static const char *const ALTS_AR_FEH[]  = { "ڤ" };
+static const char *const ALTS_AR_COMMA[]= { ".", "؟", "!", ":", "؛" };
+static const char *const ALTS_AR_DOT[]  = { "\xD9\x8E", "\xD9\x8F", "\xD9\x90", "\xD9\x91", "\xD9\x92", "\xD9\x8B", "\xD9\x8C", "\xD9\x8D" }; /* َ ُ ِ ّ ْ ً ٌ ٍ */
+
+static const char *const *osk_alts_for(struct zt_server *server, const struct osk_key *key, int *out_n) {
+	*out_n = 0;
+	if (!key || !key->label || key->action != ACT_CHAR || server->osk_emoji) return NULL;
+	const char *l = key->label;
+	if (server->osk_lang == OSK_LANG_AR && !server->osk_symbols) {
+		if (!strcmp(l, "ا")) { *out_n = 5; return ALTS_AR_ALEF; }
+		if (!strcmp(l, "ه")) { *out_n = 1; return ALTS_AR_HEH; }
+		if (!strcmp(l, "ت")) { *out_n = 1; return ALTS_AR_TEH; }
+		if (!strcmp(l, "ي")) { *out_n = 2; return ALTS_AR_YEH; }
+		if (!strcmp(l, "و")) { *out_n = 1; return ALTS_AR_WAW; }
+		if (!strcmp(l, "ل")) { *out_n = 4; return ALTS_AR_LAM; }
+		if (!strcmp(l, "ء")) { *out_n = 5; return ALTS_AR_HAMZ; }
+		if (!strcmp(l, "د")) { *out_n = 1; return ALTS_AR_DAL; }
+		if (!strcmp(l, "ك")) { *out_n = 1; return ALTS_AR_KAF; }
+		if (!strcmp(l, "ب")) { *out_n = 1; return ALTS_AR_BEH; }
+		if (!strcmp(l, "ج")) { *out_n = 1; return ALTS_AR_JEEM; }
+		if (!strcmp(l, "ف")) { *out_n = 1; return ALTS_AR_FEH; }
+		if (!strcmp(l, "،")) { *out_n = 5; return ALTS_AR_COMMA; }
+		if (!strcmp(l, ".")) { *out_n = 8; return ALTS_AR_DOT; }
+		return NULL;
+	}
+	if (!strcmp(l, "a")) { *out_n = 7; return ALTS_A; }
+	if (!strcmp(l, "c")) { *out_n = 3; return ALTS_C; }
+	if (!strcmp(l, "e")) { *out_n = 5; return ALTS_E; }
+	if (!strcmp(l, "i")) { *out_n = 5; return ALTS_I; }
+	if (!strcmp(l, "n")) { *out_n = 2; return ALTS_N; }
+	if (!strcmp(l, "o")) { *out_n = 7; return ALTS_O; }
+	if (!strcmp(l, "s")) { *out_n = 3; return ALTS_S; }
+	if (!strcmp(l, "u")) { *out_n = 5; return ALTS_U; }
+	if (!strcmp(l, "y")) { *out_n = 2; return ALTS_Y; }
+	if (!strcmp(l, "z")) { *out_n = 3; return ALTS_Z; }
+	if (!strcmp(l, ".")) { *out_n = 9; return ALTS_DOT_EN; }
+	if (!strcmp(l, ",")) { *out_n = 5; return ALTS_COMMA_EN; }
+	return NULL;
+}
+
 static void osk_row(struct zt_server *server, const struct osk_key *row, int n,
 		double y, double h, double indent) {
+	double gap = osk_gap(server);
+	double margin = indent > 0 ? indent : osk_margin(server);
 	double total = 0;
-	for (int i = 0; i < n; i++) {
-		total += row[i].weight;
-	}
-	double avail = area_w(server) - 2 * indent - (n + 1) * KEY_GAP;	/* (the keyboard spans the apps' area) */
-	double x = indent + KEY_GAP;
+	for (int i = 0; i < n; i++) total += row[i].weight;
+	double avail = area_w(server) - 2 * margin - (n - 1) * gap;
+	double x = margin;
 	for (int i = 0; i < n && server->n_keys < MAX_KEYS; i++) {
 		struct osk_key *key = &server->keys[server->n_keys++];
 		*key = row[i];
 		key->x = x;
 		key->y = y;
 		key->w = avail * row[i].weight / total;
-		key->h = h - KEY_GAP;
-		x += key->w + KEY_GAP;
+		key->h = h - gap;
+		x += key->w + gap;
 	}
 }
 
-/* Shared top-row cell width; shorter letter rows are centered. */
-static void osk_grid_row(struct zt_server *server, const struct osk_key *row,
-        int n, double y) {
-    int start = server->n_keys;
-    osk_row(server, row, n, y, osk_key_h(server), 0);
-    double unit = (area_w(server) - 11 * KEY_GAP) / 10.0;
-    double columns = 0;
-    for (int i = 0; i < n; i++) columns += row[i].weight;
-    double x = KEY_GAP + (10 - columns) * (unit + KEY_GAP) / 2.0;
-    for (int i = start; i < server->n_keys; i++) {
-        struct osk_key *key = &server->keys[i];
-        key->x = x;
-        key->w = unit * key->weight + KEY_GAP * (key->weight - 1);
-        x += key->w + KEY_GAP;
-    }
-    /* Function keys absorb the side margins; letter widths stay uniform. */
-    struct osk_key *first = &server->keys[start];
-    struct osk_key *last = &server->keys[server->n_keys - 1];
-    if (first->action == ACT_SHIFT || first->action == ACT_PAGE) {
-        first->w += first->x - KEY_GAP;
-        first->x = KEY_GAP;
-    }
-    if (last->keycode == KEY_BACKSPACE || last->keycode == KEY_ENTER)
-        last->w = area_w(server) - KEY_GAP - last->x;
-}
-
-static double osk_dot_x(struct zt_server *server) {
-    double pitch = (area_w(server) - KEY_GAP) / 10.0;
-    return 1.5 * pitch + KEY_GAP / 2.0;
-}
-
-static double osk_dot_y(struct zt_server *server) {
-    return server->osk_h - osk_key_h(server) - KEY_GAP / 2.0;
+/* Shared column width; shorter letter rows are centered with uniform dark insets.
+ * When side_stretch is true, Shift/&123/abc stretch flush left and Backspace/Enter flush right. */
+static void osk_grid_row_cols(struct zt_server *server, const struct osk_key *row,
+		int n, double y, int cols, bool side_stretch) {
+	double gap = osk_gap(server);
+	double margin = osk_margin(server);
+	double unit = (area_w(server) - 2 * margin - (cols - 1) * gap) / (double)cols;
+	double total_cols = 0;
+	for (int i = 0; i < n; i++) total_cols += row[i].weight;
+	double row_w = total_cols * unit + (total_cols - 1.0) * gap;
+	double x = (area_w(server) - row_w) / 2.0;
+	int start = server->n_keys;
+	for (int i = 0; i < n && server->n_keys < MAX_KEYS; i++) {
+		struct osk_key *key = &server->keys[server->n_keys++];
+		*key = row[i];
+		key->x = x;
+		key->y = y;
+		key->w = unit * key->weight + gap * (key->weight - 1.0);
+		key->h = osk_key_h(server) - gap;
+		x += key->w + gap;
+	}
+	if (side_stretch && server->n_keys > start) {
+		struct osk_key *first = &server->keys[start];
+		struct osk_key *last = &server->keys[server->n_keys - 1];
+		if (first->action == ACT_SHIFT || first->action == ACT_PAGE) {
+			first->w += first->x - margin;
+			first->x = margin;
+		}
+		if (last->keycode == KEY_BACKSPACE || last->keycode == KEY_ENTER) {
+			last->w = area_w(server) - margin - last->x;
+		}
+	}
 }
 
 /* Where the keyboard's top is when it is all the way up, in view points: it
  * stands on the foot of the apps' area (over the nav bar's inset upright). */
 static double osk_top(struct zt_server *server) {
-    return view_h(server) - inset_bottom(server) - server->osk_h;
+	return view_h(server) - inset_bottom(server) - server->osk_h;
 }
 
-#define K(label, code) { label, NULL, code, false, ACT_CHAR, 1 }
-#define KS(label, code) { label, NULL, code, true, ACT_CHAR, 1 }
-#define KBACKSPACE { NULL, "backspace", KEY_BACKSPACE, false, ACT_CHAR, 1.5 }
+#define K(label, code) { label, NULL, NULL, code, false, ACT_CHAR, 1 }
+#define KS(label, code) { label, NULL, NULL, code, true, ACT_CHAR, 1 }
+#define KU(label, utf8str, w) { label, NULL, utf8str, 0, false, ACT_CHAR, w }
+#define KBACKSPACE { NULL, "backspace", NULL, KEY_BACKSPACE, false, ACT_CHAR, 1.5 }
+#define KBACKSPACE_W(w) { NULL, "backspace", NULL, KEY_BACKSPACE, false, ACT_CHAR, w }
 
 static const char *const OSK_EMOJIS[] = {"😀", "😂", "😍", "😊", "😭", "😎", "🤔", "😅", "👍", "👎", "🙏", "👏", "❤", "🔥", "🎉", "✨", "😡", "😢", "😴", "😘", "😁", "💯", "✅", "👋"};
 static const unsigned OSK_EMOJI_CODES[] = {0x1f600, 0x1f602, 0x1f60d, 0x1f60a, 0x1f62d, 0x1f60e, 0x1f914, 0x1f605, 0x1f44d, 0x1f44e, 0x1f64f, 0x1f44f, 0x2764, 0x1f525, 0x1f389, 0x2728, 0x1f621, 0x1f622, 0x1f634, 0x1f618, 0x1f601, 0x1f4af, 0x2705, 0x1f44b};
@@ -10589,15 +13866,16 @@ static void osk_publish(struct zt_server *server) {
 static void osk_layout(struct zt_server *server) {
 	server->osk_base_dirty = true;
 	static const struct osk_key term[] = {
-		{ "esc", NULL, KEY_ESC, false, ACT_CHAR, 1.2 },
-		{ "tab", NULL, KEY_TAB, false, ACT_CHAR, 1.2 },
-		{ "ctrl", NULL, 0, false, ACT_CTRL, 1.2 },
-		{ "alt", NULL, 0, false, ACT_ALT, 1.2 },
-		{ NULL, "arrow-l", KEY_LEFT, false, ACT_CHAR, 1 },
-		{ NULL, "arrow-d", KEY_DOWN, false, ACT_CHAR, 1 },
-		{ NULL, "arrow-u", KEY_UP, false, ACT_CHAR, 1 },
-		{ NULL, "arrow-r", KEY_RIGHT, false, ACT_CHAR, 1 },
+		{ "esc", NULL, NULL, KEY_ESC, false, ACT_CHAR, 1.2 },
+		{ "tab", NULL, NULL, KEY_TAB, false, ACT_CHAR, 1.2 },
+		{ "ctrl", NULL, NULL, 0, false, ACT_CTRL, 1.2 },
+		{ "alt", NULL, NULL, 0, false, ACT_ALT, 1.2 },
+		{ NULL, "arrow-l", NULL, KEY_LEFT, false, ACT_CHAR, 1 },
+		{ NULL, "arrow-d", NULL, KEY_DOWN, false, ACT_CHAR, 1 },
+		{ NULL, "arrow-u", NULL, KEY_UP, false, ACT_CHAR, 1 },
+		{ NULL, "arrow-r", NULL, KEY_RIGHT, false, ACT_CHAR, 1 },
 	};
+	/* English QWERTY (10 / 9 / Shift+7+Back / 6) */
 	static const struct osk_key l1[] = { K("q", KEY_Q), K("w", KEY_W), K("e", KEY_E),
 		K("r", KEY_R), K("t", KEY_T), K("y", KEY_Y), K("u", KEY_U), K("i", KEY_I),
 		K("o", KEY_O), K("p", KEY_P) };
@@ -10605,10 +13883,25 @@ static void osk_layout(struct zt_server *server) {
 		K("f", KEY_F), K("g", KEY_G), K("h", KEY_H), K("j", KEY_J), K("k", KEY_K),
 		K("l", KEY_L) };
 	static const struct osk_key l3[] = {
-		{ NULL, "shift", 0, false, ACT_SHIFT, 1 },
+		{ NULL, "shift", NULL, 0, false, ACT_SHIFT, 1 },
 		K("z", KEY_Z), K("x", KEY_X), K("c", KEY_C), K("v", KEY_V), K("b", KEY_B),
 		K("n", KEY_N), K("m", KEY_M),
-		{ NULL, "backspace", KEY_BACKSPACE, false, ACT_CHAR, 1 } };
+		{ NULL, "backspace", NULL, KEY_BACKSPACE, false, ACT_CHAR, 1 } };
+	/* Arabic standard mobile layout (12 / 11 / 10+Back / 6) */
+	static const struct osk_key ar1[] = {
+		KU("ض", "ض", 1), KU("ص", "ص", 1), KU("ث", "ث", 1), KU("ق", "ق", 1),
+		KU("ف", "ف", 1), KU("غ", "غ", 1), KU("ع", "ع", 1), KU("ه", "ه", 1),
+		KU("خ", "خ", 1), KU("ح", "ح", 1), KU("ج", "ج", 1), KU("د", "د", 1) };
+	static const struct osk_key ar2[] = {
+		KU("ش", "ش", 1), KU("س", "س", 1), KU("ي", "ي", 1), KU("ب", "ب", 1),
+		KU("ل", "ل", 1), KU("ا", "ا", 1), KU("ت", "ت", 1), KU("ن", "ن", 1),
+		KU("م", "م", 1), KU("ك", "ك", 1), KU("ط", "ط", 1) };
+	static const struct osk_key ar3[] = {
+		KU("ئ", "ئ", 1), KU("ء", "ء", 1), KU("ؤ", "ؤ", 1), KU("ر", "ر", 1),
+		KU("لا", "لا", 1), KU("ى", "ى", 1), KU("ة", "ة", 1), KU("و", "و", 1),
+		KU("ز", "ز", 1), KU("ظ", "ظ", 1),
+		KBACKSPACE_W(2) };
+	/* Symbols (&123) */
 	static const struct osk_key s1[] = { K("1", KEY_1), K("2", KEY_2), K("3", KEY_3),
 		K("4", KEY_4), K("5", KEY_5), K("6", KEY_6), K("7", KEY_7), K("8", KEY_8),
 		K("9", KEY_9), K("0", KEY_0) };
@@ -10618,78 +13911,159 @@ static void osk_layout(struct zt_server *server) {
 	static const struct osk_key s3[] = { KS("!", KEY_1), KS("\"", KEY_APOSTROPHE),
 		K("'", KEY_APOSTROPHE), KS(":", KEY_SEMICOLON), K(";", KEY_SEMICOLON),
 		K("/", KEY_SLASH), KS("?", KEY_SLASH), KS("_", KEY_MINUS), K("=", KEY_EQUAL),
-		KBACKSPACE };
-	static const struct osk_key bottom_letters[] = {
-        { "&123", NULL, 0, false, ACT_PAGE, 1 },
-        { NULL, "smiley", 0, false, ACT_EMOJI, 1 }, K(",", KEY_COMMA),
-        { "space", NULL, KEY_SPACE, false, ACT_CHAR, 4 }, K(".", KEY_DOT),
-        { NULL, "enter", KEY_ENTER, false, ACT_CHAR, 1 } };
-    static const struct osk_key bottom_symbols[] = {
-        { "abc", NULL, 0, false, ACT_PAGE, 1 },
-        { NULL, "smiley", 0, false, ACT_EMOJI, 1 }, K(",", KEY_COMMA),
-        { "space", NULL, KEY_SPACE, false, ACT_CHAR, 4 }, K(".", KEY_DOT),
-        { NULL, "enter", KEY_ENTER, false, ACT_CHAR, 1 } };
+		{ NULL, "backspace", NULL, KEY_BACKSPACE, false, ACT_CHAR, 1 } };
+	/* Row 4 (identical 10-col grid in EN & AR): &123 | Emoji | , / ، | space | . | Enter */
+	static const struct osk_key bottom_en[] = {
+		{ "&123", NULL, NULL, 0, false, ACT_PAGE, 1 },
+		{ NULL, "smiley", NULL, 0, false, ACT_EMOJI, 1 },
+		K(",", KEY_COMMA),
+		{ "English", NULL, " ", KEY_SPACE, false, ACT_CHAR, 4 },
+		K(".", KEY_DOT),
+		{ NULL, "enter", NULL, KEY_ENTER, false, ACT_CHAR, 1 } };
+	static const struct osk_key bottom_ar[] = {
+		{ "&123", NULL, NULL, 0, false, ACT_PAGE, 1 },
+		{ NULL, "smiley", NULL, 0, false, ACT_EMOJI, 1 },
+		{ "،", NULL, "،", 0, false, ACT_CHAR, 1 },
+		{ "العربية", NULL, " ", KEY_SPACE, false, ACT_CHAR, 4 },
+		K(".", KEY_DOT),
+		{ NULL, "enter", NULL, KEY_ENTER, false, ACT_CHAR, 1 } };
+	static const struct osk_key bottom_symbols_en[] = {
+		{ "abc", NULL, NULL, 0, false, ACT_PAGE, 1 },
+		{ NULL, "smiley", NULL, 0, false, ACT_EMOJI, 1 },
+		K(",", KEY_COMMA),
+		{ "English", NULL, " ", KEY_SPACE, false, ACT_CHAR, 4 },
+		K(".", KEY_DOT),
+		{ NULL, "enter", NULL, KEY_ENTER, false, ACT_CHAR, 1 } };
+	static const struct osk_key bottom_symbols_ar[] = {
+		{ "أبج", NULL, NULL, 0, false, ACT_PAGE, 1 },
+		{ NULL, "smiley", NULL, 0, false, ACT_EMOJI, 1 },
+		{ "،", NULL, "،", 0, false, ACT_CHAR, 1 },
+		{ "العربية", NULL, " ", KEY_SPACE, false, ACT_CHAR, 4 },
+		K(".", KEY_DOT),
+		{ NULL, "enter", NULL, KEY_ENTER, false, ACT_CHAR, 1 } };
+
+	double row_h = osk_key_h(server);
 	server->n_keys = 0;
-	double y = KEY_GAP;
+	double y = osk_strip_h(server);
 	if (server->osk_terminal) {
 		osk_row(server, term, 8, y, TERM_ROW_H, 0);
 		y += TERM_ROW_H;
 	}
 	if (server->osk_emoji) {
-        struct osk_key row[8];
-        for (int r = 0; r < 3; r++) {
-            for (int i = 0; i < 8; i++) {
-                row[i] = (struct osk_key){ OSK_EMOJIS[r * 8 + i], NULL,
-                    KEY_F13 + r * 8 + i, false, ACT_CHAR, 1 };
-            }
-            osk_row(server, row, 8, y + r * osk_key_h(server), osk_key_h(server), 0);
-        }
-        static const struct osk_key controls[] = {
-            { "abc", NULL, 0, false, ACT_EMOJI, 1.5 },
-            { "space", NULL, KEY_SPACE, false, ACT_CHAR, 4 },
-            KBACKSPACE, { NULL, "enter", KEY_ENTER, false, ACT_CHAR, 1.5 } };
-        osk_row(server, controls, 4, y + 3 * osk_key_h(server), osk_key_h(server), 0);
-    } else if (server->osk_symbols) {
-        osk_row(server, s1, 10, y, osk_key_h(server), 0);
-		osk_row(server, s2, 10, y + osk_key_h(server), osk_key_h(server), 0);
-		osk_row(server, s3, 10, y + 2 * osk_key_h(server), osk_key_h(server), 0);
-		osk_grid_row(server, bottom_symbols, 6, y + 3 * osk_key_h(server));
+		struct osk_key row[8];
+		for (int r = 0; r < 3; r++) {
+			for (int i = 0; i < 8; i++) {
+				row[i] = (struct osk_key){ OSK_EMOJIS[r * 8 + i], NULL,
+					OSK_EMOJIS[r * 8 + i], 0, false, ACT_CHAR, 1 };
+			}
+			osk_row(server, row, 8, y + r * row_h, row_h, 0);
+		}
+		static const struct osk_key controls_en[] = {
+			{ "abc", NULL, NULL, 0, false, ACT_EMOJI, 1.5 },
+			{ "English", NULL, " ", KEY_SPACE, false, ACT_CHAR, 4 },
+			KBACKSPACE, { NULL, "enter", NULL, KEY_ENTER, false, ACT_CHAR, 1.5 } };
+		static const struct osk_key controls_ar[] = {
+			{ "أبج", NULL, NULL, 0, false, ACT_EMOJI, 1.5 },
+			{ "العربية", NULL, " ", KEY_SPACE, false, ACT_CHAR, 4 },
+			KBACKSPACE, { NULL, "enter", NULL, KEY_ENTER, false, ACT_CHAR, 1.5 } };
+		osk_row(server, server->osk_lang == OSK_LANG_AR ? controls_ar : controls_en,
+			4, y + 3 * row_h, row_h, 0);
+	} else if (server->osk_symbols) {
+		osk_grid_row_cols(server, s1, 10, y, 10, false);
+		osk_grid_row_cols(server, s2, 10, y + row_h, 10, false);
+		osk_grid_row_cols(server, s3, 10, y + 2 * row_h, 10, false);
+		osk_grid_row_cols(server, server->osk_lang == OSK_LANG_AR ? bottom_symbols_ar : bottom_symbols_en,
+			6, y + 3 * row_h, 10, true);
+	} else if (server->osk_lang == OSK_LANG_AR) {
+		osk_grid_row_cols(server, ar1, 12, y, 12, false);
+		osk_grid_row_cols(server, ar2, 11, y + row_h, 12, false);
+		osk_grid_row_cols(server, ar3, 11, y + 2 * row_h, 12, true);
+		osk_grid_row_cols(server, bottom_ar, 6, y + 3 * row_h, 10, true);
 	} else {
-		osk_row(server, l1, 10, y, osk_key_h(server), 0);
-		osk_grid_row(server, l2, 9, y + osk_key_h(server));
-		osk_grid_row(server, l3, 9, y + 2 * osk_key_h(server));
-		osk_grid_row(server, bottom_letters, 6, y + 3 * osk_key_h(server));
+		osk_grid_row_cols(server, l1, 10, y, 10, false);
+		osk_grid_row_cols(server, l2, 9, y + row_h, 10, false);
+		osk_grid_row_cols(server, l3, 9, y + 2 * row_h, 10, true);
+		osk_grid_row_cols(server, bottom_en, 6, y + 3 * row_h, 10, true);
 	}
-	server->osk_h = y + 4 * osk_key_h(server);
+	server->osk_h = y + 4 * row_h;
 	osk_publish(server);
 }
 
-/* The key under the finger, drawn again larger just above it, where the
- * finger does not hide it. Letters and symbols only. */
+/* Key popup preview (single pressed key) or flat 0px-radius horizontal
+ * long-press alternate popup strip directly above the pressed keycap. */
 static void draw_keypop(struct zt_server *server) {
 	bool was = server->keypop;
 	server->keypop = false;
-	if (!server->auth_active && server->osk_pressed >= 0 && server->osk_pressed < server->n_keys) {
+	bool light = shell_light(server);
+	if (!server->auth_active && server->osk_alts_open && server->osk_alts && server->osk_alts_count > 0 &&
+			server->osk_pressed >= 0 && server->osk_pressed < server->n_keys) {
 		struct osk_key *key = &server->keys[server->osk_pressed];
-		if (key->label && key->action == ACT_CHAR && strlen(key->label) == 1 &&
-				key->label[0] != ' ') {
-			double w = key->w + 16, h = osk_key_h(server) + 10;
+		int n = server->osk_alts_count;
+		double cw = key->w + 8;
+		if (cw < 36) cw = 36;
+		if (cw * n > area_w(server) - 8) cw = (area_w(server) - 8) / n;
+		double pgap = 1.5;
+		double ch = osk_key_h(server) * 0.92;
+		double w = cw * n + pgap * (n + 1), h = ch + pgap * 2;
+		cairo_t *cr;
+		struct zt_buffer *buffer = zt_buffer_create(server, w, h, &cr);
+		set_rgb(cr, light ? OSK_LIGHT_BG : OSK_DARK_BG);
+		cairo_paint(cr);
+		bool upper = osk_shift_active(server) && server->osk_lang == OSK_LANG_EN;
+		for (int i = 0; i < n; i++) {
+			bool sel = (i == server->osk_alts_sel);
+			if (sel) {
+				set_rgb(cr, server->accent);
+			} else {
+				set_rgb(cr, light ? OSK_LIGHT_KEY : OSK_DARK_KEY);
+			}
+			double cx = pgap + i * (cw + pgap);
+			cairo_rectangle(cr, cx, pgap, cw, ch);
+			cairo_fill(cr);
+			if (sel) cairo_set_source_rgb(cr, 1, 1, 1);
+			else set_rgb(cr, light ? OSK_LIGHT_FG : OSK_DARK_FG);
+			char txt[16];
+			snprintf(txt, sizeof(txt), "%s", server->osk_alts[i]);
+			if (upper && osk_is_ascii_lower(txt)) txt[0] -= 32;
+			draw_text(cr, txt, FONT_OSK, server->osk_lang == OSK_LANG_AR ? 19 : 22, cx, pgap, cw, ch, true);
+		}
+		zt_buffer_show(server, &server->keypop_layer, buffer, cr, w, h);
+		double x = key->x + key->w / 2 - w / 2;
+		double pad = osk_margin(server);
+		if (x < pad) x = pad;
+		if (x > area_w(server) - w - pad) x = area_w(server) - w - pad;
+		double py = osk_top(server) + key->y - h - osk_gap(server);
+		server->osk_alts_x = area_x(server) + x;
+		server->osk_alts_y = py;
+		server->osk_alts_cell_w = cw + pgap;
+		server->osk_alts_cell_h = ch;
+		server->keypop_x = (float)server->osk_alts_x;
+		server->keypop_y = (float)py;
+		server->keypop = true;
+	} else if (!server->auth_active && server->osk_pressed >= 0 && server->osk_pressed < server->n_keys) {
+		struct osk_key *key = &server->keys[server->osk_pressed];
+		if (key->label && key->action == ACT_CHAR && key->keycode != KEY_SPACE &&
+				!server->osk_emoji && (osk_is_single_char(key->label) || !strcmp(key->label, "لا"))) {
+			double w = key->w + 14;
+			if (w < 44) w = 44;
+			double h = osk_key_h(server) * 1.05;
 			cairo_t *cr;
 			struct zt_buffer *buffer = zt_buffer_create(server, w, h, &cr);
 			set_rgb(cr, server->accent);
 			cairo_paint(cr);
-			char label[2] = { key->label[0], 0 };
-			if (label[0] >= 'a' && label[0] <= 'z' && server->osk_shift) {
+			char label[16];
+			snprintf(label, sizeof(label), "%s", key->label);
+			if (osk_is_ascii_lower(label) && osk_shift_active(server)) {
 				label[0] -= 32;
 			}
 			cairo_set_source_rgb(cr, 1, 1, 1);
-			draw_text(cr, label, FONT_REGULAR, 34, 0, 0, w, h, true);
+			double fsz = server->osk_lang == OSK_LANG_AR ? 30 : 34;
+			draw_text(cr, label, FONT_OSK, fsz, 0, 0, w, h, true);
 			zt_buffer_show(server, &server->keypop_layer, buffer, cr, w, h);
-			/* (view points: over the keyboard, inside the apps' area) */
 			double x = key->x + key->w / 2 - w / 2;
 			x = x < 0 ? 0 : x > area_w(server) - w ? area_w(server) - w : x;
 			server->keypop_x = (float)(area_x(server) + x);
-			server->keypop_y = (float)(osk_top(server) + key->y - h);
+			server->keypop_y = (float)(osk_top(server) + key->y - h - osk_gap(server));
 			server->keypop = true;
 		}
 	}
@@ -10698,11 +14072,78 @@ static void draw_keypop(struct zt_server *server) {
 	}
 }
 
+static void osk_draw_key(struct zt_server *server, cairo_t *cr, struct osk_key *key, bool pressed) {
+	bool light = shell_light(server);
+	bool is_caps = (key->action == ACT_SHIFT && server->osk_caps_lock);
+	bool is_shift_on = (key->action == ACT_SHIFT && server->osk_shift && !server->osk_caps_lock);
+	bool latched = is_shift_on ||
+		(key->action == ACT_CTRL && server->osk_ctrl) ||
+		(key->action == ACT_ALT && server->osk_alt);
+	/* Strictly flat 0px border-radius uniform keycap fill (#424242 dark / #FFFFFF light).
+	 * Active/pressed fill changes instantly to accent; Caps Lock uses white/black inversion. */
+	if (pressed && !is_caps) {
+		set_rgb(cr, server->accent);
+	} else if (is_caps) {
+		set_rgb(cr, light ? 0x000000 : 0xFFFFFF);
+	} else if (latched) {
+		set_rgb(cr, server->accent);
+	} else {
+		set_rgb(cr, light ? OSK_LIGHT_KEY : OSK_DARK_KEY);
+	}
+	cairo_rectangle(cr, key->x, key->y, key->w, key->h);
+	cairo_fill(cr);
+
+	if (is_caps) {
+		set_rgb(cr, light ? 0xFFFFFF : 0x000000);
+	} else if (pressed || latched) {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+	} else if (key->keycode == KEY_SPACE) {
+		if (light) cairo_set_source_rgba(cr, 0, 0, 0, 0.65);
+		else cairo_set_source_rgba(cr, 1, 1, 1, 0.72);
+	} else {
+		set_rgb(cr, light ? OSK_LIGHT_FG : OSK_DARK_FG);
+	}
+
+	if (key->icon) {
+		const char *icon = key->icon;
+		if (key->action == ACT_SHIFT) {
+			icon = is_caps ? "shift-caps" : is_shift_on ? "shift-on" : "shift";
+		}
+		double isz = key->keycode == KEY_ENTER ? 19 : 18;
+		draw_icon(cr, icon, key->x + key->w / 2, key->y + key->h / 2, isz);
+	} else {
+		char label[32];
+		snprintf(label, sizeof(label), "%s", key->label ? key->label : "");
+		bool is_single = osk_is_single_char(label);
+		bool is_lam_alef = strcmp(label, "لا") == 0;
+		if (osk_is_ascii_lower(label) && osk_shift_active(server)) {
+			label[0] -= 32;
+		}
+		double fsz;
+		if (server->osk_emoji && key->action == ACT_CHAR && key->keycode != KEY_SPACE) {
+			fsz = 22;
+		} else if (key->keycode == KEY_SPACE) {
+			fsz = 12.5;
+		} else if (key->action == ACT_PAGE || key->action == ACT_EMOJI ||
+				key->action == ACT_CTRL || key->action == ACT_ALT ||
+				(!is_single && !is_lam_alef)) {
+			fsz = 13.5;
+		} else if (server->osk_lang == OSK_LANG_AR && !server->osk_symbols) {
+			fsz = is_lam_alef ? 15.0 : 17.0;
+		} else {
+			fsz = 21.5;
+		}
+		double dy = osk_is_baseline_punct(key) ? key->h * 0.12 : 0;
+		draw_text(cr, label, FONT_OSK, fsz, key->x, key->y + dy, key->w, key->h - dy, true);
+	}
+}
+
 static void draw_osk(struct zt_server *server) {
-	int pw = (int)ceil(area_w(server) * server->scale);	/* (the apps' area wide) */
+	int pw = (int)ceil(area_w(server) * server->scale);
 	int ph = (int)ceil(server->osk_h * server->scale);
 	int tw = (pw + 63) / 64 * 64;
 	int th = (ph + 63) / 64 * 64;
+	bool light = shell_light(server);
 
 	if (server->osk_base_dirty || !server->osk_base_surface ||
 			cairo_image_surface_get_width(server->osk_base_surface) != tw ||
@@ -10713,52 +14154,11 @@ static void draw_osk(struct zt_server *server) {
 		server->osk_base_surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw, th);
 		cairo_t *bcr = cairo_create(server->osk_base_surface);
 		cairo_scale(bcr, server->scale, server->scale);
-		/* dark: black between grey keys with white labels; light: a light grey
-		 * base, lighter keys, the theme's ink on them (latched and pressed keys
-		 * are the accent with white in both) */
-		bool light = shell_light(server);
-		if (light) {
-			cairo_set_source_rgb(bcr, 0.80, 0.80, 0.80);
-		} else {
-			cairo_set_source_rgb(bcr, 0, 0, 0);
-		}
+		/* Solid flat #1F1F1F (or #DFDFDF in light theme) across keyboard AND suggestion strip */
+		set_rgb(bcr, light ? OSK_LIGHT_BG : OSK_DARK_BG);
 		cairo_paint(bcr);
-
 		for (int i = 0; i < server->n_keys; i++) {
-			struct osk_key *key = &server->keys[i];
-			bool latched = (key->action == ACT_SHIFT && server->osk_shift) ||
-				(key->action == ACT_CTRL && server->osk_ctrl) ||
-				(key->action == ACT_ALT && server->osk_alt);
-			bool letter = key->label && strlen(key->label) == 1;
-			if (latched) {
-				set_rgb(bcr, server->accent);
-			} else if (letter) {
-				if (light) cairo_set_source_rgb(bcr, 0.96, 0.96, 0.96);
-				else cairo_set_source_rgb(bcr, 0.2, 0.2, 0.2);
-			} else {
-				if (light) cairo_set_source_rgb(bcr, 0.88, 0.88, 0.88);
-				else cairo_set_source_rgb(bcr, 0.12, 0.12, 0.12);
-			}
-			cairo_rectangle(bcr, key->x, key->y, key->w, key->h);
-			cairo_fill(bcr);
-			if (light && !latched) {
-				set_rgb(bcr, shell_fg_color(server));
-			} else {
-				cairo_set_source_rgb(bcr, 1, 1, 1);
-			}
-			if (key->icon) {
-				const char *icon = key->action == ACT_SHIFT && server->osk_shift ?
-					"shift-on" : key->icon;
-				draw_icon(bcr, icon, key->x + key->w / 2, key->y + key->h / 2, 18);
-			} else {
-				char label[16];
-				snprintf(label, sizeof(label), "%s", key->label);
-				if (letter && label[0] >= 'a' && label[0] <= 'z' && server->osk_shift) {
-					label[0] -= 32;
-				}
-				draw_text(bcr, label, FONT_REGULAR, server->osk_emoji && key->action == ACT_CHAR ? 24 : letter ? 20 : 13, key->x, key->y,
-					key->w, key->h, true);
-			}
+			osk_draw_key(server, bcr, &server->keys[i], false);
 		}
 		cairo_destroy(bcr);
 		cairo_surface_flush(server->osk_base_surface);
@@ -10782,46 +14182,13 @@ static void draw_osk(struct zt_server *server) {
 	}
 	cairo_surface_mark_dirty(buffer->surface);
 
+	/* Draw reserved top suggestion strip (always solid #1F1F1F, populated by WORKER 3) */
+	osk_suggest_draw(server, cr, osk_strip_h(server));
+
 	if (server->osk_pressed >= 0 && server->osk_pressed < server->n_keys) {
-		struct osk_key *key = &server->keys[server->osk_pressed];
-		set_rgb(cr, server->accent);
-		cairo_rectangle(cr, key->x, key->y, key->w, key->h);
-		cairo_fill(cr);
-		cairo_set_source_rgb(cr, 1, 1, 1);
-		if (key->icon) {
-			const char *icon = key->action == ACT_SHIFT && server->osk_shift ?
-				"shift-on" : key->icon;
-			draw_icon(cr, icon, key->x + key->w / 2, key->y + key->h / 2, 18);
-		} else {
-			char label[16];
-			snprintf(label, sizeof(label), "%s", key->label);
-			bool letter = key->label && strlen(key->label) == 1;
-			if (letter && label[0] >= 'a' && label[0] <= 'z' && server->osk_shift) {
-				label[0] -= 32;
-			}
-			draw_text(cr, label, FONT_REGULAR, server->osk_emoji && key->action == ACT_CHAR ? 24 : letter ? 20 : 13, key->x, key->y,
-				key->w, key->h, true);
-		}
+		osk_draw_key(server, cr, &server->keys[server->osk_pressed], true);
 	}
 
-    bool light = shell_light(server);
-    if (server->osk_trackpad) {
-        if (light) cairo_set_source_rgb(cr, 0.92, 0.92, 0.92);
-        else cairo_set_source_rgb(cr, 0.08, 0.08, 0.08);
-        cairo_paint(cr);
-        if (light) cairo_set_source_rgb(cr, 0.40, 0.40, 0.40);
-        else cairo_set_source_rgb(cr, 0.55, 0.55, 0.55);
-        draw_text(cr, "move cursor", FONT_REGULAR, 16, 0, 0,
-            area_w(server), server->osk_h, true);
-    }
-    /* The corner dot stays small; its invisible touch target is larger. */
-    if (light) set_rgb(cr, shell_bg_color(server));
-    else cairo_set_source_rgb(cr, 0, 0, 0);
-    cairo_arc(cr, osk_dot_x(server), osk_dot_y(server), 10, 0, 2 * M_PI);
-    cairo_fill(cr);
-    set_rgb(cr, server->accent);
-    cairo_arc(cr, osk_dot_x(server), osk_dot_y(server), 3.5, 0, 2 * M_PI);
-    cairo_fill(cr);
 	zt_buffer_show(server, &server->osk_layer, buffer, cr, area_w(server), server->osk_h);
 	draw_keypop(server);
 }
@@ -10839,10 +14206,14 @@ static double app_height(struct zt_server *server) {
  * being typed into to end above the keyboard, and no more. */
 static void animate(struct zt_server *server, float *value, float to, uint32_t duration,
 		uint32_t delay, bool ease_in);
+static bool surface_has_kb_inset(struct zt_server *server, struct wlr_surface *surface);
+static void kb_insets_update(struct zt_server *server);
 static void osk_lift(struct zt_server *server) {
 	float lift = 0;
 	if (server->osk_visible && server->shown && !is_terminal(server->shown) &&
-			!server->shown->android_runtime && server->osk_box_bottom >= 0 && !server->osk_app_resizes) {
+			!server->shown->android_runtime &&
+			!surface_has_kb_inset(server, server->shown->xdg_toplevel->base->surface) &&
+			server->osk_box_bottom >= 0 && !server->osk_app_resizes) {
 		double keyboard_top = osk_top(server);
 		double box = area_y(server) + server->osk_box_bottom + 10;
 		lift = box > keyboard_top ? (float)(box - keyboard_top) : 0;
@@ -10862,10 +14233,17 @@ static void osk_lift(struct zt_server *server) {
  * Waydroid/ATL have their own density. */
 #define FOREIGN_ZOOM_TABLET 0.75
 static double app_zoom(struct zt_server *server, struct zt_toplevel *toplevel) {
+	const char *id = toplevel->xdg_toplevel->app_id;
+	if (id && (strcasestr(id, "zaptide") || strcasestr(id, "org.luminusos.ZapTide"))) {
+		double sc = server->scale > 0.0f ? server->scale : 2.7;
+		double target_w = 422.0;
+		double step = floor(((double)server->width * sc / target_w) * 120.0);
+		if (step < 120.0) step = 120.0;
+		return (step / 120.0) / sc;
+	}
 	if (!server->tablet_mode) {
 		return 1.0;
 	}
-	const char *id = toplevel->xdg_toplevel->app_id;
 	if (toplevel->android_runtime || (id && (!strncmp(id, "waydroid.", 9) || !strcmp(id, "Waydroid")))) {
 		return 1.0;
 	}
@@ -10990,12 +14368,24 @@ static void osk_show(struct zt_server *server, bool visible) {
 	}
 	if (visible) {
 		osk_layout(server);
+		osk_suggest_update(server);
 		draw_osk(server);
 	} else {
-		server->osk_shift = server->osk_ctrl = server->osk_alt = false;
+		server->osk_shift = server->osk_caps_lock = server->osk_ctrl = server->osk_alt = false;
 		server->osk_symbols = false;
 		server->osk_emoji = false;
-		server->key_prefix[0] = 0;
+		server->osk_alts_open = false;
+		server->osk_alts = NULL;
+		server->osk_alts_count = 0;
+		server->osk_space_switched = false;
+		server->osk_hold_index = -1;
+		server->osk_suggest_pressed = -1;
+		server->osk_suggest_dragging = false;
+		server->osk_suggest_scroll = 0;
+		if (server->osk_hold_timer) wl_event_source_timer_update(server->osk_hold_timer, 0);
+		osk_prev_commit_verbatim(server, true);
+		if (server->suggest_eng) osk_suggest_flush(server->suggest_eng);
+		osk_suggest_update(server);
 		osk_publish(server);
 	}
 	animate(server, &server->osk_slide, visible ? 1.0f : 0.0f, OSK_MS, 0, false);
@@ -11009,6 +14399,7 @@ static void osk_show(struct zt_server *server, bool visible) {
 		app_configure(server, server->shown);
 	}
 	osk_lift(server);
+	kb_insets_update(server);
 }
 
 static bool is_terminal(struct zt_toplevel *toplevel) {
@@ -11025,6 +14416,8 @@ static bool is_terminal(struct zt_toplevel *toplevel) {
 
 static void text_inputs_focus(struct zt_server *server, struct wlr_surface *surface) {
 	server->key_prefix[0] = 0;
+	server->prev_word[0] = 0;
+	osk_suggest_update(server);
 	struct zt_text_input *ti;
 	wl_list_for_each(ti, &server->text_inputs, link) {
 		if (ti->input->focused_surface && ti->input->focused_surface != surface) {
@@ -11481,6 +14874,8 @@ static void close_inherited(void) {
 	close_range(3, ~0U, 0);
 }
 
+static void wd_toast(struct zt_server *server, const char *text);
+
 static void launch_core(struct zt_server *server, const char *command) {
     struct zt_toplevel *existing;
     wl_list_for_each(existing, &server->toplevels, link) {
@@ -11503,6 +14898,28 @@ static void launch_core(struct zt_server *server, const char *command) {
 		wl_list_for_each(t, &server->toplevels, link) {
 			const char *id = t->xdg_toplevel->app_id;
 			if (t->mapped && id && strcmp(id, want) == 0) {
+				server->launch_ms = now_ms();
+				show_toplevel(server, t);
+				return;
+			}
+		}
+	}
+	/* Droidloom hard lockout: if state is off, abort before waking or launching */
+	const char *dl = strstr(command, "droidloomctl launch ");
+	if (dl) {
+		if (!droidloom_refresh_state()) {
+			server->tapped = -1;
+			wd_toast(server, "Droidloom is OFF — enable it in Droidloom Switch");
+			wlr_log(WLR_INFO, "droidloom lockout: blocked '%s'", command);
+			return;
+		}
+		const char *pkg = dl + 20;
+		char want[200];
+		snprintf(want, sizeof(want), "%.*s", (int)strcspn(pkg, " "), pkg);
+		struct zt_toplevel *t;
+		wl_list_for_each(t, &server->toplevels, link) {
+			const char *aid = t->xdg_toplevel->app_id;
+			if (t->mapped && !t->background_hidden && aid && strcmp(aid, want) == 0) {
 				server->launch_ms = now_ms();
 				show_toplevel(server, t);
 				return;
@@ -11635,6 +15052,7 @@ static void launch(struct zt_server *server, const char *command) {
 	bool upright = g_panel_turn && start_land(server) && !server->lf_on && !command_turns(command) &&
 		!desk_chosen(server);	/* (Desktop Mode: never upright) */
 	launch_core(server, command);
+	tile_clear_notifs_for_cmd(server, command);
 	if (upright && server->shown && app_turns(server->shown)) {
 		upright = false;
 	}
@@ -11873,7 +15291,7 @@ static void card_footer_bake(struct zt_server *server, struct zt_layer *out,
 		}
 		draw_glyph(server, cr, key, label, icon * 0.5, icon * 0.5, icon * 0.62);
 	} else {
-		draw_ztos_logo(cr, icon * 0.5, icon * 0.5, icon * 0.60);
+		draw_wp81_logo(cr, icon * 0.5, icon * 0.5, icon * 0.60);
 	}
 	double tx = icon + 10.0;
 	double size = 16.5;
@@ -12129,31 +15547,6 @@ static void switcher_pick(struct zt_server *server, int slot) {
 	switcher_select_card(server, slot);
 }
 
-/* An app went away while a tapped card was on its way (switcher_select_card):
- * the slots are fewer now, so the tapped item takes the new rightmost one
- * and the shuffle, if it was still running, ends there; render_frame then
- * zooms it in. A zoom that had begun carries on. */
-static void sw_pick_keep(struct zt_server *server, int item) {
-	int last = server->n_cards, w = 0;
-	for (int s = 0; s <= last; s++) {
-		int other = server->sw_order[s];
-		if (other != item) {
-			server->sw_order[w++] = other;	/* (w <= s: read before it is written) */
-		}
-	}
-	server->sw_order[last] = item;
-	for (int s = 0; s <= last; s++) {
-		if (server->sw_order[s] == last) server->sw_start_pos = s;
-	}
-	server->sw_pick_card = last;
-	snap(server, &server->switch_x, (float)last);
-	anim_stop(server, &server->sw_shuf_t);
-	server->sw_shuf_t = 1.0f;
-	anim_stop(server, &server->sw_gap_t);
-	server->sw_gap_t = 1.0f;
-	damage(server);
-}
-
 /* Remove app item idx and smoothly slide remaining cards horizontally to close the gap. */
 static void switcher_remove_card(struct zt_server *server, int i) {
 	if (i < 0 || i >= server->n_cards) {
@@ -12168,15 +15561,6 @@ static void switcher_remove_card(struct zt_server *server, int i) {
 		}
 	}
 	if (rem_slot < 0) rem_slot = i;
-	/* the item a tap is already bringing forward (Start: n_cards), by its
-	 * index once this one is out; the tapped app itself gone: Start */
-	int picked = server->sw_closing ? sw_slot_item(server, server->sw_pick_card) : -1;
-	if (picked == i) {
-		picked = server->n_cards;
-	}
-	if (picked > i) {
-		picked--;
-	}
 	if (rem_slot > server->sw_start_pos && server->sw_start_rank > 0) {
 		server->sw_start_rank--;
 	}
@@ -12199,10 +15583,6 @@ static void switcher_remove_card(struct zt_server *server, int i) {
 	server->card_close_press_slot = -1;
 	snap(server, &server->drop, 0.0f);
 	server->switch_moving = false;
-	if (picked >= 0) {
-		sw_pick_keep(server, picked);
-		return;
-	}
 	/* Anchor visual positions so zero jump occurs, then hold briefly and slide smoothly.
 	 * WP 8.1 exact rule: if a card exists to the left of the closed card, pull the LEFT
 	 * side right while keeping the right side (incl. Start) completely still; only when
@@ -13280,7 +16660,9 @@ static void note_remove(struct zt_server *server, int i) {
 	memmove(&server->notes[i], &server->notes[i + 1], sizeof(server->notes[0]) * (size_t)(server->n_notes - i - 1));
 	server->n_notes--;
 	server->notes_dirty = true;
+	server->notifs_disk_dirty = true;
 	lock_notes_changed(server);
+	tiles_sync_notifs(server);
 }
 
 /* A tap on a notification whose sender offered to open: it hears of it. */
@@ -13410,9 +16792,11 @@ static void shade_activate(struct zt_server *server, int index) {
 	case 8: /* CLEAR ALL */
 		server->n_notes = 0;
 		server->notes_dirty = true;
+		server->notifs_disk_dirty = true;
 		server->note_scroll = 0;
 		server->note_v = 0;
 		lock_notes_changed(server);
+		tiles_sync_notifs(server);
 		draw_shade(server);
 		damage(server);
 		break;
@@ -13491,27 +16875,165 @@ static void vkbd_send(struct zt_server *server, uint32_t keycode, bool shift) {
 	wlr_seat_keyboard_notify_modifiers(server->seat, &none);
 }
 
+/* Build vkbd XKB keymap using verified evdev keycode slots so all 24 emojis
+ * plus dynamic Arabic/diacritic codepoints work on raw wl_keyboard clients. */
+static void vkbd_rebuild_keymap(struct zt_server *server) {
+	static const uint32_t candidate_codes[] = {
+		/* F13..F24 (12) */
+		183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194,
+		/* PLAYCD..HP (12) */
+		200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211,
+		/* extra safe media/prog codes for dynamic non-ASCII fallback (20) */
+		212, 213, 214, 215, 216, 217, 218, 219, 220, 221,
+		222, 223, 224, 225, 226, 227, 228, 229, 230, 231,
+	};
+	struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	if (!ctx) return;
+	struct xkb_keymap *base = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	if (!base) { xkb_context_unref(ctx); return; }
+	if (server->vkbd_slot_count == 0) {
+		int n = 0;
+		for (size_t i = 0; i < sizeof(candidate_codes) / sizeof(candidate_codes[0]) && n < 64; i++) {
+			if (xkb_keymap_key_get_name(base, candidate_codes[i] + 8)) {
+				server->vkbd_slot_key[n] = candidate_codes[i];
+				server->vkbd_slot_cp[n] = n < 24 ? OSK_EMOJI_CODES[n] : 0;
+				n++;
+			}
+		}
+		server->vkbd_slot_count = n;
+		server->vkbd_dyn_next = n > 24 ? 24 : 0;
+	}
+	char map[8192];
+	size_t used = snprintf(map, sizeof(map),
+		"xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; "
+		"xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; "
+		"xkb_symbols { include \"pc+us+inet(evdev)\" ");
+	for (int i = 0; i < server->vkbd_slot_count && used + 64 < sizeof(map); i++) {
+		if (!server->vkbd_slot_cp[i]) continue;
+		const char *name = xkb_keymap_key_get_name(base, server->vkbd_slot_key[i] + 8);
+		if (name) {
+			used += snprintf(map + used, sizeof(map) - used,
+				"key <%s> { [ U%04X ] }; ", name, server->vkbd_slot_cp[i]);
+		}
+	}
+	snprintf(map + used, sizeof(map) - used, "}; };");
+	struct xkb_keymap *kmap = xkb_keymap_new_from_string(ctx, map,
+		XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	if (kmap) {
+		wlr_keyboard_set_keymap(&server->vkbd, kmap);
+		xkb_keymap_unref(kmap);
+	}
+	xkb_keymap_unref(base);
+	xkb_context_unref(ctx);
+}
+
+static bool vkbd_find_ascii_key(struct zt_server *server, uint32_t cp, uint32_t *out_code, bool *out_shift) {
+	if (cp == ' ') { *out_code = KEY_SPACE; *out_shift = false; return true; }
+	if (cp == '\n') { *out_code = KEY_ENTER; *out_shift = false; return true; }
+	if (cp == '\t') { *out_code = KEY_TAB; *out_shift = false; return true; }
+	struct xkb_keymap *km = server->vkbd.keymap;
+	if (!km) return false;
+	for (uint32_t kc = 1; kc < 128; kc++) {
+		for (int lvl = 0; lvl < 2; lvl++) {
+			const xkb_keysym_t *syms = NULL;
+			int n = xkb_keymap_key_get_syms_by_level(km, kc + 8, 0, lvl, &syms);
+			if (n == 1 && xkb_keysym_to_utf32(syms[0]) == cp) {
+				*out_code = kc;
+				*out_shift = (lvl == 1);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static void vkbd_send_unicode(struct zt_server *server, uint32_t cp) {
+	if (cp < 0x80) {
+		uint32_t kc = 0; bool sh = false;
+		if (vkbd_find_ascii_key(server, cp, &kc, &sh)) vkbd_send(server, kc, sh);
+		return;
+	}
+	for (int i = 0; i < server->vkbd_slot_count; i++) {
+		if (server->vkbd_slot_cp[i] == cp) {
+			vkbd_send(server, server->vkbd_slot_key[i], false);
+			return;
+		}
+	}
+	if (server->vkbd_slot_count <= 24) return;
+	int slot = server->vkbd_dyn_next;
+	if (slot < 24 || slot >= server->vkbd_slot_count) slot = 24;
+	server->vkbd_slot_cp[slot] = cp;
+	server->vkbd_dyn_next = slot + 1 < server->vkbd_slot_count ? slot + 1 : 24;
+	vkbd_rebuild_keymap(server);
+	vkbd_send(server, server->vkbd_slot_key[slot], false);
+}
+
+static struct zt_text_input *osk_active_text_input(struct zt_server *server) {
+	struct zt_text_input *ti;
+	wl_list_for_each(ti, &server->text_inputs, link) {
+		if (ti->input->current_enabled && ti->input->focused_surface &&
+				ti->input->focused_surface == server->seat->keyboard_state.focused_surface) {
+			return ti;
+		}
+	}
+	return NULL;
+}
+
+/* Commit arbitrary UTF-8 (English, Arabic, ligatures, diacritics, emoji).
+ * Uses zwp_text_input_v3 commit_string when active; falls back to wl_keyboard
+ * (ASCII keycode or dynamic U%04X XKB slot) for raw keyboard clients. */
+static bool osk_commit_utf8(struct zt_server *server, const char *utf8) {
+	if (!utf8 || !utf8[0] || server->osk_ctrl || server->osk_alt) return false;
+	struct zt_text_input *ti = osk_active_text_input(server);
+	if (ti) {
+		wlr_text_input_v3_send_commit_string(ti->input, utf8);
+		wlr_text_input_v3_send_done(ti->input);
+		return true;
+	}
+	const char *p = utf8;
+	while (*p) {
+		uint32_t cp = 0;
+		int len = utf8_decode_one(p, &cp);
+		if (len <= 0) break;
+		vkbd_send_unicode(server, cp);
+		p += len;
+	}
+	return true;
+}
+
+/* Delete n_chars / n_bytes backward. Mode 0 sends KEY_BACKSPACE x n_chars;
+ * mode 1 sends text_input_v3 delete_surrounding_text(n_bytes, 0) + done. */
+static void osk_delete_chars(struct zt_server *server, int n_chars, int n_bytes) {
+	if (n_chars <= 0 && n_bytes <= 0) return;
+	if (server->osk_delete_mode == 1 && n_bytes > 0) {
+		struct zt_text_input *ti = osk_active_text_input(server);
+		if (ti) {
+			wlr_text_input_v3_send_delete_surrounding_text(ti->input, (uint32_t)n_bytes, 0);
+			wlr_text_input_v3_send_done(ti->input);
+			return;
+		}
+	}
+	bool ctrl = server->osk_ctrl, alt = server->osk_alt;
+	server->osk_ctrl = server->osk_alt = false;
+	for (int i = 0; i < n_chars; i++) {
+		vkbd_send(server, KEY_BACKSPACE, false);
+	}
+	server->osk_ctrl = ctrl;
+	server->osk_alt = alt;
+}
+
 /* Text-input clients may let their input method consume keyboard events.
  * Commit printable OSK text to the enabled, focused editor exactly once;
  * shortcuts and editing/navigation keys continue through the keyboard. */
 static bool osk_commit_text(struct zt_server *server, uint32_t keycode, bool shift) {
-	if (server->osk_ctrl || server->osk_alt) return false;
+	if (server->osk_ctrl || server->osk_alt || keycode == 0) return false;
 	const xkb_keysym_t *syms = NULL;
 	int n = xkb_keymap_key_get_syms_by_level(server->vkbd.keymap,
 		keycode + 8, 0, shift ? 1 : 0, &syms);
 	char text[64] = "";
 	if (n != 1 || xkb_keysym_to_utf8(syms[0], text, sizeof(text)) <= 1 ||
 			(unsigned char)text[0] < 0x20 || text[0] == 0x7f) return false;
-	struct zt_text_input *ti;
-	wl_list_for_each(ti, &server->text_inputs, link) {
-		if (ti->input->current_enabled && ti->input->focused_surface &&
-				ti->input->focused_surface == server->seat->keyboard_state.focused_surface) {
-			wlr_text_input_v3_send_commit_string(ti->input, text);
-			wlr_text_input_v3_send_done(ti->input);
-			return true;
-		}
-	}
-	return false;
+	return osk_commit_utf8(server, text);
 }
 
 /* ---- searching the app list ---------------------------------------------- */
@@ -13559,8 +17081,10 @@ static void search_key(struct zt_server *server, struct osk_key *key) {
 			server->search[len] = ' ';
 			server->search[len + 1] = 0;
 		}
-	} else if (key->label && key->label[0] && len + strlen(key->label) < sizeof(server->search)) {
-		strcat(server->search, key->label);
+	} else if ((key->utf8 ? key->utf8 : key->label) &&
+			(key->utf8 ? key->utf8[0] : key->label[0]) &&
+			len + strlen(key->utf8 ? key->utf8 : key->label) < sizeof(server->search)) {
+		strcat(server->search, key->utf8 ? key->utf8 : key->label);
 	} else {
 		return;
 	}
@@ -13995,8 +17519,10 @@ static void hyper_key(struct zt_server *server, struct osk_key *key) {
 			server->hyper_q[len] = ' ';
 			server->hyper_q[len + 1] = 0;
 		}
-	} else if (key->label && key->label[0] && len + strlen(key->label) < sizeof(server->hyper_q)) {
-		strcat(server->hyper_q, key->label);
+	} else if ((key->utf8 ? key->utf8 : key->label) &&
+			(key->utf8 ? key->utf8[0] : key->label[0]) &&
+			len + strlen(key->utf8 ? key->utf8 : key->label) < sizeof(server->hyper_q)) {
+		strcat(server->hyper_q, key->utf8 ? key->utf8 : key->label);
 	} else {
 		return;
 	}
@@ -14046,10 +17572,23 @@ static void osk_activate(struct zt_server *server, int index) {
 		return;
 	}
 	switch (key->action) {
-	case ACT_SHIFT:
-		server->osk_shift = !server->osk_shift;
+	case ACT_SHIFT: {
+		uint32_t now = now_ms();
+		if (server->osk_caps_lock) {
+			server->osk_caps_lock = false;
+			server->osk_shift = false;
+			server->osk_last_shift_ms = 0;
+		} else if (server->osk_shift && now - server->osk_last_shift_ms <= OSK_CAPS_TAP_MS) {
+			server->osk_caps_lock = true;
+			server->osk_shift = true;
+			server->osk_last_shift_ms = 0;
+		} else {
+			server->osk_shift = !server->osk_shift;
+			server->osk_last_shift_ms = server->osk_shift ? now : 0;
+		}
 		server->osk_base_dirty = true;
 		break;
+	}
 	case ACT_CTRL:
 		server->osk_ctrl = !server->osk_ctrl;
 		server->osk_base_dirty = true;
@@ -14061,43 +17600,139 @@ static void osk_activate(struct zt_server *server, int index) {
 	case ACT_EMOJI:
 		server->osk_emoji = !server->osk_emoji;
 		server->osk_shift = false;
+		server->osk_caps_lock = false;
 		osk_layout(server);
 		break;
 	case ACT_PAGE:
 		server->osk_emoji = false;
 		server->osk_symbols = !server->osk_symbols;
 		server->osk_shift = false;
+		server->osk_caps_lock = false;
 		osk_layout(server);
 		break;
-	case ACT_CHAR:
-        if (server->auth_active) {
-            const xkb_keysym_t *syms = NULL;
-            int level = key->shift || server->osk_shift ? 1 : 0;
-            int n = xkb_keymap_key_get_syms_by_level(server->vkbd.keymap, key->keycode+8, 0, level, &syms);
-            char text[64] = "";
-            if (n > 0) xkb_keysym_to_utf8(syms[0], text, sizeof(text));
-            auth_input(server, key->keycode, text);
-            if (server->osk_shift) server->osk_base_dirty = true;
-            server->osk_shift = server->osk_ctrl = server->osk_alt = false;
-            server->key_prefix[0] = 0;
-            break;
-        }
-		if (!osk_commit_text(server, key->keycode, key->shift || server->osk_shift)) {
-			vkbd_send(server, key->keycode, key->shift || server->osk_shift);
+	case ACT_CHAR: {
+		bool shifted = key->shift || osk_shift_active(server);
+		if (server->auth_active) {
+			char text[64] = "";
+			if (key->utf8) {
+				snprintf(text, sizeof(text), "%s", key->utf8);
+			} else if (key->keycode) {
+				const xkb_keysym_t *syms = NULL;
+				int level = shifted ? 1 : 0;
+				int n = xkb_keymap_key_get_syms_by_level(server->vkbd.keymap, key->keycode+8, 0, level, &syms);
+				if (n > 0) xkb_keysym_to_utf8(syms[0], text, sizeof(text));
+			}
+			auth_input(server, key->keycode, text);
+			if (server->osk_shift && !server->osk_caps_lock) server->osk_base_dirty = true;
+			if (!server->osk_caps_lock) server->osk_shift = false;
+			server->osk_ctrl = server->osk_alt = false;
+			server->key_prefix[0] = 0;
+			osk_suggest_update(server);
+			break;
 		}
-		size_t n = strlen(server->key_prefix);
-        if (key->keycode == KEY_BACKSPACE) {
-            if (n) server->key_prefix[n - 1] = 0;
-        } else if (key->label && key->label[0] >= 'a' && key->label[0] <= 'z' && !key->label[1]) {
-            if (n + 1 < sizeof(server->key_prefix)) {
-                server->key_prefix[n] = key->label[0]; server->key_prefix[n + 1] = 0;
-            }
-        } else server->key_prefix[0] = 0;
-		/* shift, ctrl and alt apply to one key, then let go */
-		if (server->osk_shift || server->osk_ctrl || server->osk_alt) server->osk_base_dirty = true;
-		server->osk_shift = server->osk_ctrl = server->osk_alt = false;
+		/* STRICT NO-AUTOCOMPLETE: Space/Enter/punct NEVER replace typed text;
+		 * they only commit the key itself and record the verbatim word for next-word prediction. */
+		const char *committed = NULL;
+		char upper_buf[2] = {0, 0};
+		bool is_space = (key->keycode == KEY_SPACE);
+		bool is_enter = (key->keycode == KEY_ENTER);
+		if (is_space) {
+			if (!osk_commit_utf8(server, " ")) vkbd_send(server, KEY_SPACE, false);
+			osk_prev_commit_verbatim(server, false);
+		} else if (is_enter) {
+			if (!osk_commit_text(server, key->keycode, shifted)) {
+				vkbd_send(server, KEY_ENTER, shifted);
+			}
+			osk_prev_commit_verbatim(server, true);
+		} else if (key->utf8 && !server->osk_ctrl && !server->osk_alt) {
+			if (!osk_commit_utf8(server, key->utf8)) {
+				if (key->keycode) vkbd_send(server, key->keycode, shifted);
+			}
+			committed = key->utf8;
+		} else {
+			if (!osk_commit_text(server, key->keycode, shifted)) {
+				if (key->keycode) vkbd_send(server, key->keycode, shifted);
+			}
+			if (key->label && osk_is_ascii_lower(key->label)) {
+				upper_buf[0] = shifted ? (char)(key->label[0] - 32) : key->label[0];
+				committed = upper_buf;
+			} else if (key->label && key->label[0] && key->label[1] == '\0' &&
+					(unsigned char)key->label[0] >= 0x21 && (unsigned char)key->label[0] <= 0x7E) {
+				committed = key->label;
+			}
+		}
+		if (key->keycode == KEY_BACKSPACE) {
+			osk_prefix_pop(server);
+		} else if (is_space || is_enter) {
+			/* already recorded verbatim above */
+		} else if (committed) {
+			char prev_copy[sizeof(server->key_prefix)];
+			snprintf(prev_copy, sizeof(prev_copy), "%s", server->key_prefix);
+			osk_prefix_push(server, committed);
+			if (prev_copy[0] && !server->key_prefix[0]) {
+				/* Non-word punctuation ended a word: record verbatim without replacing */
+				bool sent_end = (strcmp(committed, ".") == 0 || strcmp(committed, "!") == 0 ||
+					strcmp(committed, "?") == 0 || strcmp(committed, "\xD8\x9F") == 0);
+				if (server->suggest_eng && !server->auth_active) {
+					osk_suggest_learn(server->suggest_eng, osk_suggest_lang(server),
+						server->prev_word, prev_copy);
+				}
+				if (sent_end) server->prev_word[0] = 0;
+				else snprintf(server->prev_word, sizeof(server->prev_word), "%s", prev_copy);
+			}
+		} else {
+			osk_prev_commit_verbatim(server, false);
+		}
+		osk_suggest_update(server);
+		/* single-shot shift, ctrl and alt apply to one key; caps lock stays on */
+		if ((server->osk_shift && !server->osk_caps_lock) || server->osk_ctrl || server->osk_alt) {
+			server->osk_base_dirty = true;
+		}
+		if (!server->osk_caps_lock) server->osk_shift = false;
+		server->osk_ctrl = server->osk_alt = false;
 		break;
 	}
+	}
+}
+
+/* 400ms hold timer: hold spacebar toggles EN<->AR; hold letter/punct opens flat alternates popup */
+static int osk_hold_fired(void *data) {
+	struct zt_server *server = data;
+	int i = server->osk_hold_index;
+	if (i < 0 || !server->osk_visible || server->osk_pressed != i || i >= server->n_keys) {
+		server->osk_hold_index = -1;
+		return 0;
+	}
+	struct osk_key *key = &server->keys[i];
+	if (key->keycode == KEY_SPACE) {
+		server->osk_lang = server->osk_lang == OSK_LANG_AR ? OSK_LANG_EN : OSK_LANG_AR;
+		server->osk_shift = false;
+		server->osk_caps_lock = false;
+		server->osk_space_switched = true;
+		server->key_prefix[0] = 0;
+		server->prev_word[0] = 0;
+		server->osk_alts_open = false;
+		osk_suggest_update(server);
+		hap(server, HAP_TICK, HG_KEYS);
+		osk_layout(server);
+		draw_osk(server);
+		damage(server);
+		wlr_log(WLR_INFO, "keyboard language switched to %s",
+			server->osk_lang == OSK_LANG_AR ? "AR" : "EN");
+		return 0;
+	}
+	int n_alts = 0;
+	const char *const *alts = osk_alts_for(server, key, &n_alts);
+	if (alts && n_alts > 0) {
+		server->osk_alts = alts;
+		server->osk_alts_count = n_alts;
+		server->osk_alts_sel = n_alts / 2;
+		server->osk_alts_open = true;
+		hap(server, HAP_TICK, HG_KEYS);
+		draw_keypop(server);
+		damage(server);
+	}
+	return 0;
 }
 
 #define KEY_REPEAT_DELAY_MS	450
@@ -14129,6 +17764,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		executable[length] = '\0';
 		const char *name = strrchr(executable, '/');
 		toplevel->android_runtime = name && strcmp(name + 1, "android-translation-layer") == 0;
+		toplevel->droidloom_window = name && strcmp(name + 1, "droidloom-wayland") == 0;
 	}
 	const char *app_id = toplevel->xdg_toplevel->app_id;
 	if (app_id && !strncmp(app_id, "waydroid.", 9)) {
@@ -14159,10 +17795,6 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		return;
 	}
 	toplevel->mapped = true;
-	if (app_id && server->shown && server->shown != toplevel &&
-			(!strcmp(app_id, "ztfiles-pick") || !strcmp(app_id, "xdg-desktop-portal-gtk"))) {
-		toplevel->asker = server->shown;
-	}
     bool matches = true;
     if (app_id && !strncmp(app_id, "waydroid.", 9)) {
         android_window_command(server, app_id + 9, "waydroid",
@@ -14266,10 +17898,8 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (server->shown == toplevel) {
-		/* Closing an app lands on Start, as it does on the phone; a file
-		 * chooser goes back to the app that asked. */
-		struct zt_toplevel *asker = toplevel->asker && toplevel->asker->mapped ? toplevel->asker : NULL;
-		show_toplevel(server, asker);
+		/* Closing an app lands on Start, as it does on the phone. */
+		show_toplevel(server, NULL);
 		server->leaving = NULL;	/* its buffer is gone: nothing to swing out */
 	}
 	damage(server);
@@ -14371,19 +18001,36 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&toplevel->unmap.link);
 	wl_list_remove(&toplevel->commit.link);
 	wl_list_remove(&toplevel->destroy.link);
+	wl_list_remove(&toplevel->request_fullscreen.link);
 	wl_list_remove(&toplevel->link);
 	if (server->rot_wait == toplevel) {
 		rot_freeze_end(server, false);
 	}
 	cf_forget(server, toplevel);	/* (no card points at it any more) */
-	struct zt_toplevel *other;
-	wl_list_for_each(other, &server->toplevels, link) {
-		if (other->asker == toplevel) other->asker = NULL;
-	}
 	if (server->lf_card == toplevel) {
 		server->lf_card = NULL;	/* (the launch flip's front face: gone) */
 	}
 	free(toplevel);
+}
+
+static void xdg_toplevel_request_fullscreen(struct wl_listener *listener, void *data) {
+	struct zt_toplevel *toplevel = wl_container_of(listener, toplevel, request_fullscreen);
+	struct zt_server *server = toplevel->server;
+	bool want = toplevel->xdg_toplevel->requested.fullscreen;
+	if (toplevel->fullscreen == want) {
+		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, want);
+		return;
+	}
+	toplevel->fullscreen = want;
+	wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, want);
+	wlr_log(WLR_INFO, "fullscreen: '%s' -> %s (orient=%d target=%d)",
+		app_name(toplevel), want ? "ON" : "OFF", server->orient, rot_target(server));
+	if (toplevel == server->shown) {
+		if (rot_target(server) == server->orient) {
+			app_configure(server, toplevel);
+		}
+		damage(server);
+	}
 }
 
 static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
@@ -14402,6 +18049,8 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 	wl_signal_add(&xdg_toplevel->base->surface->events.commit, &toplevel->commit);
 	toplevel->destroy.notify = xdg_toplevel_destroy;
 	wl_signal_add(&xdg_toplevel->events.destroy, &toplevel->destroy);
+	toplevel->request_fullscreen.notify = xdg_toplevel_request_fullscreen;
+	wl_signal_add(&xdg_toplevel->events.request_fullscreen, &toplevel->request_fullscreen);
 }
 
 static void xdg_popup_commit(struct wl_listener *listener, void *data) {
@@ -14460,9 +18109,79 @@ static void server_new_decoration(struct wl_listener *listener, void *data) {
 
 /* ---- text-input-v3: a focused field asks for the keyboard ----------------- */
 
+static bool osk_is_word_cp(uint32_t cp) {
+	return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+		(cp >= '0' && cp <= '9') || cp == '\'' || cp == ':' || cp == '_' || cp == '+' || cp == '-' ||
+		(cp >= 0x0621 && cp <= 0x064A) || (cp >= 0x064B && cp <= 0x065F) ||
+		cp == 0x0670 || cp == 0x0671;
+}
+
+static void osk_sync_surrounding(struct zt_server *server, const char *text, uint32_t cursor) {
+	if (!text || !text[0]) return;
+	size_t tlen = strlen(text);
+	if (cursor > tlen) cursor = (uint32_t)tlen;
+	/* Walk backward from cursor extracting active word and optional previous word */
+	const char *p = text + cursor;
+	const char *w_end = p;
+	while (p > text) {
+		const char *prev = p - 1;
+		while (prev > text && ((unsigned char)*prev & 0xC0) == 0x80) prev--;
+		uint32_t cp = 0;
+		utf8_decode_one(prev, &cp);
+		if (!osk_is_word_cp(cp)) break;
+		p = prev;
+	}
+	const char *w_start = p;
+	char new_active[sizeof(server->key_prefix)] = "";
+	size_t alen = (size_t)(w_end - w_start);
+	if (alen > 0 && alen < sizeof(new_active)) {
+		memcpy(new_active, w_start, alen);
+		new_active[alen] = '\0';
+	}
+	char new_prev[sizeof(server->prev_word)] = "";
+	const char *q = w_start;
+	while (q > text) {
+		const char *prev = q - 1;
+		while (prev > text && ((unsigned char)*prev & 0xC0) == 0x80) prev--;
+		uint32_t cp = 0;
+		utf8_decode_one(prev, &cp);
+		if (osk_is_word_cp(cp)) break;
+		if (cp == '.' || cp == '!' || cp == '?' || cp == '\n' || cp == 0x061F) { q = text; break; }
+		q = prev;
+	}
+	const char *pw_end = q;
+	while (q > text) {
+		const char *prev = q - 1;
+		while (prev > text && ((unsigned char)*prev & 0xC0) == 0x80) prev--;
+		uint32_t cp = 0;
+		utf8_decode_one(prev, &cp);
+		if (!osk_is_word_cp(cp)) break;
+		q = prev;
+	}
+	size_t plen = (size_t)(pw_end - q);
+	if (plen > 0 && plen < sizeof(new_prev)) {
+		memcpy(new_prev, q, plen);
+		new_prev[plen] = '\0';
+	}
+	if (strcmp(new_active, server->key_prefix) != 0 || strcmp(new_prev, server->prev_word) != 0) {
+		snprintf(server->key_prefix, sizeof(server->key_prefix), "%s", new_active);
+		snprintf(server->prev_word, sizeof(server->prev_word), "%s", new_prev);
+		if (server->osk_visible) {
+			osk_suggest_update(server);
+			draw_osk(server);
+		}
+	}
+}
+
 static void text_input_commit(struct wl_listener *listener, void *data) {
 	struct zt_text_input *ti = wl_container_of(listener, ti, commit);
 	struct zt_server *server = ti->server;
+	if ((ti->input->current.features & WLR_TEXT_INPUT_V3_FEATURE_SURROUNDING_TEXT) &&
+			ti->input->current.surrounding.text &&
+			ti->input->current.surrounding.text[0]) {
+		osk_sync_surrounding(server, ti->input->current.surrounding.text,
+			ti->input->current.surrounding.cursor);
+	}
 	if (!(ti->input->current.features & WLR_TEXT_INPUT_V3_FEATURE_CURSOR_RECTANGLE) || !server->shown) {
 		return;
 	}
@@ -14534,6 +18253,221 @@ static void server_new_text_input(struct wl_listener *listener, void *data) {
 	if (server->shown) {
 		text_inputs_focus(server, server->shown->xdg_toplevel->base->surface);
 	}
+}
+
+/* ---- denial_insets_manager_v1 (v3) / keyboard & system insets ------------
+ * Reports ztOS OSK height (logical points) to Droidloom so Android sets
+ * InsetsSource(type=ime) and adjustResize moves chat bars right above the
+ * keyboard without resizing the Wayland surface.
+ * Also implements v3 get_system_insets sending (0, 0) because ztmetro
+ * already reserves its own status/nav bars (1080x2222); without v3
+ * droidloom-wayland falls back to top=48/bottom=24 (130px/65px) padding. */
+
+struct zt_kb_inset {
+	struct wl_list link;
+	struct zt_server *server;
+	struct wl_resource *resource;
+	struct wlr_surface *surface;
+	struct wl_listener surface_destroy;
+	uint32_t last_sent;
+	bool sent_once;
+};
+
+static const struct wl_interface *denial_insets_types_null[] = { NULL, NULL };
+
+static const struct wl_message denial_keyboard_inset_v1_requests[] = {
+	{ "destroy", "", denial_insets_types_null },
+};
+
+static const struct wl_message denial_keyboard_inset_v1_events[] = {
+	{ "inset", "uu", denial_insets_types_null },
+};
+
+static const struct wl_interface denial_keyboard_inset_v1_interface = {
+	"denial_keyboard_inset_v1", 3,
+	1, denial_keyboard_inset_v1_requests,
+	1, denial_keyboard_inset_v1_events,
+};
+
+static const struct wl_message denial_system_insets_v1_requests[] = {
+	{ "destroy", "", denial_insets_types_null },
+};
+
+static const struct wl_message denial_system_insets_v1_events[] = {
+	{ "insets", "uu", denial_insets_types_null },
+};
+
+static const struct wl_interface denial_system_insets_v1_interface = {
+	"denial_system_insets_v1", 3,
+	1, denial_system_insets_v1_requests,
+	1, denial_system_insets_v1_events,
+};
+
+static const struct wl_interface *denial_insets_set_self_managed_types[] = {
+	&wl_surface_interface,
+};
+
+static const struct wl_interface *denial_insets_get_keyboard_inset_types[] = {
+	&denial_keyboard_inset_v1_interface,
+	&wl_surface_interface,
+};
+
+static const struct wl_interface *denial_insets_get_system_insets_types[] = {
+	&denial_system_insets_v1_interface,
+	&wl_surface_interface,
+};
+
+static const struct wl_message denial_insets_manager_v1_requests[] = {
+	{ "set_self_managed", "o", denial_insets_set_self_managed_types },
+	{ "destroy", "", denial_insets_types_null },
+	{ "get_keyboard_inset", "2no", denial_insets_get_keyboard_inset_types },
+	{ "get_system_insets", "3no", denial_insets_get_system_insets_types },
+};
+
+static const struct wl_interface denial_insets_manager_v1_interface = {
+	"denial_insets_manager_v1", 3,
+	4, denial_insets_manager_v1_requests,
+	0, NULL,
+};
+
+static bool surface_has_kb_inset(struct zt_server *server, struct wlr_surface *surface) {
+	if (!surface) {
+		return false;
+	}
+	struct zt_kb_inset *ki;
+	wl_list_for_each(ki, &server->kb_insets, link) {
+		if (ki->surface == surface) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void kb_insets_update(struct zt_server *server) {
+	uint32_t h = (server->osk_visible && !desk_on(server) && server->osk_h > 0)
+		? (uint32_t)lround(server->osk_h) : 0;
+	struct wlr_surface *shown_surface =
+		server->shown ? server->shown->xdg_toplevel->base->surface : NULL;
+	struct zt_kb_inset *ki;
+	wl_list_for_each(ki, &server->kb_insets, link) {
+		uint32_t target = (ki->surface && ki->surface == shown_surface) ? h : 0;
+		if (!ki->sent_once || ki->last_sent != target) {
+			wl_resource_post_event(ki->resource, 0, target, 0u);
+			ki->last_sent = target;
+			ki->sent_once = true;
+			wlr_log(WLR_INFO, "denial-insets: keyboard inset %u for surface %p (shown %p)",
+				target, (void *)ki->surface, (void *)shown_surface);
+		}
+	}
+}
+
+static void kb_inset_surface_destroy(struct wl_listener *listener, void *data) {
+	struct zt_kb_inset *ki = wl_container_of(listener, ki, surface_destroy);
+	wl_list_remove(&ki->surface_destroy.link);
+	ki->surface = NULL;
+}
+
+static void kb_inset_resource_destroy(struct wl_resource *resource) {
+	struct zt_kb_inset *ki = wl_resource_get_user_data(resource);
+	if (!ki) {
+		return;
+	}
+	if (ki->surface) {
+		wl_list_remove(&ki->surface_destroy.link);
+		ki->surface = NULL;
+	}
+	wl_list_remove(&ki->link);
+	free(ki);
+}
+
+static void kb_inset_destroy_req(struct wl_client *client, struct wl_resource *resource) {
+	wl_resource_destroy(resource);
+}
+
+static const struct {
+	void (*destroy)(struct wl_client *, struct wl_resource *);
+} kb_inset_impl = {
+	.destroy = kb_inset_destroy_req,
+};
+
+static void denial_insets_set_self_managed(struct wl_client *client,
+		struct wl_resource *resource, struct wl_resource *surface_res) {
+	struct wlr_surface *surface = wlr_surface_from_resource(surface_res);
+	wlr_log(WLR_INFO, "denial-insets: set_self_managed surface %p", (void *)surface);
+}
+
+static void denial_insets_destroy(struct wl_client *client, struct wl_resource *resource) {
+	wl_resource_destroy(resource);
+}
+
+static void denial_insets_get_keyboard_inset(struct wl_client *client,
+		struct wl_resource *resource, uint32_t id, struct wl_resource *surface_res) {
+	struct zt_server *server = wl_resource_get_user_data(resource);
+	struct wlr_surface *surface = wlr_surface_from_resource(surface_res);
+	uint32_t ver = wl_resource_get_version(resource);
+	struct wl_resource *res = wl_resource_create(client,
+		&denial_keyboard_inset_v1_interface, ver, id);
+	if (!res) {
+		wl_resource_post_no_memory(resource);
+		return;
+	}
+	struct zt_kb_inset *ki = calloc(1, sizeof(*ki));
+	if (!ki) {
+		wl_resource_destroy(res);
+		wl_resource_post_no_memory(resource);
+		return;
+	}
+	ki->server = server;
+	ki->resource = res;
+	ki->surface = surface;
+	if (surface) {
+		ki->surface_destroy.notify = kb_inset_surface_destroy;
+		wl_signal_add(&surface->events.destroy, &ki->surface_destroy);
+	}
+	wl_list_insert(&server->kb_insets, &ki->link);
+	wl_resource_set_implementation(res, &kb_inset_impl, ki, kb_inset_resource_destroy);
+	wlr_log(WLR_INFO, "denial-insets: get_keyboard_inset surface %p (v%u)", (void *)surface, ver);
+	kb_insets_update(server);
+}
+
+static void denial_insets_get_system_insets(struct wl_client *client,
+		struct wl_resource *resource, uint32_t id, struct wl_resource *surface_res) {
+	struct wlr_surface *surface = wlr_surface_from_resource(surface_res);
+	uint32_t ver = wl_resource_get_version(resource);
+	struct wl_resource *res = wl_resource_create(client,
+		&denial_system_insets_v1_interface, ver, id);
+	if (!res) {
+		wl_resource_post_no_memory(resource);
+		return;
+	}
+	wl_resource_set_implementation(res, &kb_inset_impl, NULL, NULL);
+	wl_resource_post_event(res, 0, 0u, 0u);
+	wlr_log(WLR_INFO, "denial-insets: get_system_insets surface %p (v%u) -> 0,0",
+		(void *)surface, ver);
+}
+
+static const struct {
+	void (*set_self_managed)(struct wl_client *, struct wl_resource *, struct wl_resource *);
+	void (*destroy)(struct wl_client *, struct wl_resource *);
+	void (*get_keyboard_inset)(struct wl_client *, struct wl_resource *, uint32_t, struct wl_resource *);
+	void (*get_system_insets)(struct wl_client *, struct wl_resource *, uint32_t, struct wl_resource *);
+} denial_insets_impl = {
+	.set_self_managed = denial_insets_set_self_managed,
+	.destroy = denial_insets_destroy,
+	.get_keyboard_inset = denial_insets_get_keyboard_inset,
+	.get_system_insets = denial_insets_get_system_insets,
+};
+
+static void denial_insets_bind(struct wl_client *client, void *data,
+		uint32_t version, uint32_t id) {
+	struct wl_resource *res = wl_resource_create(client,
+		&denial_insets_manager_v1_interface, version, id);
+	if (!res) {
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_resource_set_implementation(res, &denial_insets_impl, data, NULL);
+	wlr_log(WLR_INFO, "denial-insets: client bound v%u", version);
 }
 
 /* ---- touch --------------------------------------------------------------- */
@@ -14687,17 +18621,19 @@ static double next_key_weight(const char *prefix, char next) {
 static int key_at(struct zt_server *server, double x, double y) {
     x -= area_x(server);
     y -= osk_top(server);
-    if (x < 0 || x >= area_w(server) || y < 0 || y >= server->osk_h) return -1;
+    if (x < 0 || x >= area_w(server) || y < osk_strip_h(server) || y >= server->osk_h) return -1;
+    double gap = osk_gap(server);
     int nearest = -1;
     double best = 1e9;
     for (int i = 0; i < server->n_keys; i++) {
         struct osk_key *key = &server->keys[i];
-        double dx = (x - key->x - key->w / 2) / (key->w / 2 + KEY_GAP / 2);
-        double dy = (y - key->y - key->h / 2) / (key->h / 2 + KEY_GAP / 2);
+        double dx = (x - key->x - key->w / 2) / (key->w / 2 + gap / 2);
+        double dy = (y - key->y - key->h / 2) / (key->h / 2 + gap / 2);
         if (fabs(dx) < .6 && fabs(dy) < .6) return i;
         double score = dx * dx + dy * dy;
-        if (!server->osk_symbols && !server->osk_emoji && !server->osk_ctrl && !server->osk_alt &&
-                key->action == ACT_CHAR && key->label && !key->label[1])
+        if (server->osk_lang == OSK_LANG_EN && !server->osk_symbols && !server->osk_emoji &&
+                !server->osk_ctrl && !server->osk_alt &&
+                key->action == ACT_CHAR && key->label && osk_is_ascii_lower(key->label))
             score -= .5 * next_key_weight(server->key_prefix, key->label[0]);
         if (score < best) { best = score; nearest = i; }
     }
@@ -15092,7 +19028,16 @@ static void tile_resize(struct zt_server *server, int index) {
 	t->size = t->size == TILE_SMALL ? TILE_MEDIUM : t->size == TILE_MEDIUM ? TILE_WIDE : TILE_SMALL;
 	tiles_replace(server);
 	t->off_x = t->off_y = 0;	/* it changes shape where it stands */
+	wp81_layer_free(server, &t->back_layer);
+	wp81_layer_free(server, &t->label_layer);
+	wp81_layer_free(server, &t->media_layer);
+	t->flip = 0.0f;
+	t->peek = 0.0f;
+	t->back_stale = tile_has_back(t);
 	draw_tile(server, index);
+	if (t->back_stale && !retro_on(server)) {
+		draw_tile_back(server, index);
+	}
 	save_tiles(server);
 	hap(server, HAP_CLICK, HG_TILES);
 }
@@ -15206,7 +19151,7 @@ static void nav_activate(struct zt_server *server, int index) {
 		if (index == NAV_BACK) pc_pad_close(server);	/* the lock drops back */
 		return;
 	}
-	if (server->volume_open) {
+	if (server->volume_open || server->volume_bt_open) {
 		volume_hide(server);	/* any button puts the opened banner away */
 		if (index == NAV_BACK) return;
 	}
@@ -15250,8 +19195,11 @@ static void nav_activate(struct zt_server *server, int index) {
 		} else if (server->shown && background_app(server->shown)) {
                 server->shown->background_hidden = true;
                 show_toplevel(server, NULL);
-            } else if (server->shown) {
-			vkbd_send(server, KEY_ESC, false);
+		} else if (server->shown) {
+			const char *aid = server->shown->xdg_toplevel->app_id;
+			bool browser_back = aid && (strcasestr(aid, "helium") ||
+				strcasestr(aid, "chromium") || strcasestr(aid, "chrome"));
+			vkbd_send(server, (server->shown->droidloom_window || browser_back) ? KEY_BACK : KEY_ESC, false);
 		} else if (retro_on(server)) {
 			dm_launcher_back(server->dm, wall_ms());
 			damage(server);
@@ -15438,7 +19386,9 @@ static void output_pick(struct zt_server *server, const char *to) {
 	}
 	run_detached("sh", "-c", "if pactl list short sinks | cut -f2 | grep -qx ztos-eq; then pactl set-default-sink \"$0\"; sleep 2; "
 		"else pactl set-default-sink \"$0\" && "
-		"pactl list short sink-inputs | cut -f1 | while read -r i; do pactl move-sink-input \"$i\" \"$0\"; done; fi; "
+		"pactl list sink-inputs | awk '/^Sink Input #/{if (id && !skip) print id; id=substr($3,2); skip=0} "
+		"/node\\.name = \"effect_output\\./{skip=1} END{if (id && !skip) print id}' | "
+		"while read -r i; do pactl move-sink-input \"$i\" \"$0\"; done; fi; "
 		OUTPUTS_SH, out[pick].name);
 	/* the file says so in a moment; the banner says so now */
 	char path[256];
@@ -15510,7 +19460,7 @@ static bool draw_bt_parts(struct zt_server *server, cairo_t *cr, const struct pa
 	const struct { const char *name; int level; bool charging; } sides[3] = {
 		{ "left", server->bt_left, strchr(server->bt_charging, 'l') != NULL },
 		{ "right", server->bt_right, strchr(server->bt_charging, 'r') != NULL },
-		{ "case", server->bt_case, false },
+		{ "case", server->bt_case, strchr(server->bt_charging, 'c') != NULL },
 	};
 	bool two = server->bt_left >= 0 || server->bt_right >= 0;
 	if (!two && server->bt_battery < 0) return false;
@@ -15541,25 +19491,163 @@ static bool draw_bt_parts(struct zt_server *server, cairo_t *cr, const struct pa
 	return true;
 }
 
+static void animate_cubic_out(struct zt_server *server, float *value, float to, uint32_t duration) {
+	animate(server, value, to, duration, 0, false);
+	for (int i = 0; i < MAX_ANIMS; i++) {
+		struct zt_anim *a = &server->anims[i];
+		if (a->active && a->value == value && a->to == to) {
+			a->cubic_out = true;
+			a->quart_out = false;
+			a->wp_open_spring = false;
+			a->linear = false;
+			a->rev_ease = false;
+			a->overshoot = 0.0f;
+			a->wplog = 0.0f;
+			a->sw_zoom_curve = false;
+			break;
+		}
+	}
+}
+
+static void animate_quart_out(struct zt_server *server, float *value, float to, uint32_t duration) {
+	animate(server, value, to, duration, 0, false);
+	for (int i = 0; i < MAX_ANIMS; i++) {
+		struct zt_anim *a = &server->anims[i];
+		if (a->active && a->value == value && a->to == to) {
+			a->quart_out = true;
+			a->cubic_out = false;
+			a->wp_open_spring = false;
+			a->linear = false;
+			a->rev_ease = false;
+			a->overshoot = 0.0f;
+			a->wplog = 0.0f;
+			a->sw_zoom_curve = false;
+			break;
+		}
+	}
+}
+
+static void animate_wp_open(struct zt_server *server, float *value, float to, uint32_t duration) {
+	animate(server, value, to, duration, 0, false);
+	for (int i = 0; i < MAX_ANIMS; i++) {
+		struct zt_anim *a = &server->anims[i];
+		if (a->active && a->value == value && a->to == to) {
+			a->wp_open_spring = true;
+			a->cubic_out = false;
+			a->quart_out = false;
+			a->linear = false;
+			a->rev_ease = false;
+			a->overshoot = 0.0f;
+			a->wplog = 0.0f;
+			a->sw_zoom_curve = false;
+			break;
+		}
+	}
+}
+
+/* ---- Windows Phone 8.1 Volume Slider & Media Controls ----------------------
+ * 1:1 visual and interaction replica:
+ *   State A: Collapsed compact bar (no active media)
+ *   State B: Collapsed bar + circular transport buttons + 2-line metadata
+ *   State C: Expanded dual-channel sliders (00-10 Ringer, 00-30 Media)
+ *            + real-device footer (SILENT MODE + SOUND SETTINGS + up chevron)
+ * Surface is always flat #1F1F1F with sharp 90 deg corners and dynamic accent. */
+enum {
+	VOL_TOUCH_NONE = 0,
+	VOL_TOUCH_BAR = 1,
+	VOL_TOUCH_RING_SLIDER = 2,
+	VOL_TOUCH_MEDIA_SLIDER = 3,
+	VOL_TOUCH_BTN = 4,
+};
+
+#define VOL_PAD		16.0
+#define VOL_TRACK_X	52.0
+#define VOL_TRACK_H	9.0
+#define VOL_THUMB_W	10.0
+#define VOL_THUMB_H	26.0
+#define VOL_RING_HDR_Y	8.0
+#define VOL_RING_CY	63.0
+#define VOL_MEDIA_HDR_Y	89.0
+#define VOL_MEDIA_CY	144.0
+#define VOL_FOOTER_Y	178.0
+#define VOL_FOOTER_CY	203.0
+#define VOL_BTN_R	23.0
+#define VOL_BTN_STEP	74.0
+#define VOL_BTN_CY	76.0
+
+static void volume_load_vibe(struct zt_server *server) {
+	char path[512], word[40] = "";
+	const char *home = getenv("HOME");
+	snprintf(path, sizeof(path), "%s/.config/ztmetro/ring-vibration", home ? home : "");
+	server->volume_vibe_silent = true;
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	int r = 1, s = 1;
+	if (fscanf(f, "%d %d %39s", &r, &s, word) >= 2) {
+		server->volume_vibe_silent = (s != 0);
+	}
+	fclose(f);
+}
+
+static bool volume_vibrate_active(const struct zt_server *server) {
+	return server->volume_vibe_silent && server->haptics_enabled;
+}
+
+static int ring_level_10(const struct zt_server *server) {
+	int lvl = (server->ring_volume * VOLUME_RING_MAX + VOLUME_MAX / 2) / VOLUME_MAX;
+	return lvl < 0 ? 0 : lvl > VOLUME_RING_MAX ? VOLUME_RING_MAX : lvl;
+}
+
+static void ring_set_10(struct zt_server *server, int lvl10) {
+	if (lvl10 < 0) lvl10 = 0;
+	if (lvl10 > VOLUME_RING_MAX) lvl10 = VOLUME_RING_MAX;
+	if (lvl10 > 0) server->ring_prev_10 = lvl10;
+	server->ring_volume = (lvl10 * VOLUME_MAX + VOLUME_RING_MAX / 2) / VOLUME_RING_MAX;
+	config_keep("ring_volume", lvl10 * 10);
+}
+
+static double volume_media_h(const struct zt_server *server) {
+	if (!server->media) return 0.0;
+	return server->media_artist[0] ? MEDIA_H : 80.0;
+}
+
+static double volume_collapsed_h(const struct zt_server *server) {
+	return VOLUME_H + volume_media_h(server);
+}
+
+static double volume_base_h(const struct zt_server *server) {
+	return server->volume_open ? VOLUME_EXP_H : volume_collapsed_h(server);
+}
+
+static double volume_target_h(const struct zt_server *server) {
+	return volume_base_h(server) + server->volume_ext;
+}
+
 static const char *const BT_MODES[3] = { "noise", "transparency", "normal" };
 static const char *const BT_MODE_NAMES[3] = { "noise cancelling", "transparency", "off" };
 
-/* (opened in landscape, there is no room for the track as well) */
-static double volume_media_h(struct zt_server *server) {
-	return server->media && !(server->volume_open && view_h(server) < 500) ? MEDIA_H : 0;
+static bool volume_bt_row_visible(struct zt_server *server, const struct output_entry *out, int n_out, int cur) {
+	bool bt = cur >= 0 && output_is_bluetooth(&out[cur]);
+	bool headset = bt_charge_shown(server, cur >= 0 ? &out[cur] : NULL);
+	return bt || headset || (server->bt_audio && server->bt_name[0]);
 }
 
-static double banner_h(struct zt_server *server) {
-	return VOLUME_H + volume_media_h(server) + OUTPUT_H + server->volume_ext;
-}
-
-/* What the opened part has and where, before it is drawn: the banner is as
- * high as this makes it. */
-static void volume_lay_out(struct zt_server *server, const struct output_entry *out, int n_out, int cur) {
-	double top = VOLUME_H + volume_media_h(server) + OUTPUT_H, y = top;
+/* Compute PR #40 earbud status & output routing geometry below State A/B/C. */
+static void volume_bt_lay_out(struct zt_server *server, const struct output_entry *out, int n_out, int cur) {
+	double base = volume_base_h(server);
+	server->volume_bt_has_row = volume_bt_row_visible(server, out, n_out, cur);
 	server->volume_noise_y = server->volume_outs_y = -1;
 	server->volume_n_outs = 0;
-	if (server->volume_open) {
+	if (!server->volume_bt_has_row) {
+		server->volume_bt_row_y = -1;
+		server->volume_ext = 0.0;
+		server->volume_bt_open = false;
+		return;
+	}
+	if (server->locked) server->volume_bt_open = false;
+	server->volume_bt_row_y = base;
+	double y = base + OUTPUT_H;
+	if (server->volume_bt_open) {
 		bool bt = cur >= 0 && output_is_bluetooth(&out[cur]);
 		bool charge = bt_charge_shown(server, cur >= 0 ? &out[cur] : NULL);
 		if (charge) y += (bt ? 0 : BT_NAME_H) + BT_PARTS_H + 14;
@@ -15578,12 +19666,12 @@ static void volume_lay_out(struct zt_server *server, const struct output_entry *
 			y += 34 + server->volume_n_outs * OUTPUT_ROW_H + 4;
 		}
 	}
-	server->volume_ext = y - top;
+	server->volume_ext = y - base;
 }
 
-static void draw_volume_open(struct zt_server *server, cairo_t *cr, const struct panel_ink *c,
+static void draw_volume_bt_open(struct zt_server *server, cairo_t *cr, const struct panel_ink *c,
 		const struct output_entry *out, int n_out, int cur) {
-	double y = VOLUME_H + volume_media_h(server) + OUTPUT_H, w = area_w(server) - 32;
+	double y = server->volume_bt_row_y + OUTPUT_H, w = area_w(server) - 32;
 	bool bt = cur >= 0 && output_is_bluetooth(&out[cur]);
 	if (bt_charge_shown(server, cur >= 0 ? &out[cur] : NULL)) {
 		if (!bt) {
@@ -15636,125 +19724,898 @@ static void draw_volume_open(struct zt_server *server, cairo_t *cr, const struct
 	}
 }
 
-/* The banner's time is `ms` from now; opened, it has none. */
-static void volume_linger(struct zt_server *server, int ms) {
-	wl_event_source_timer_update(server->volume_timer, server->volume_open ? 0 : ms);
+static bool volume_visible(const struct zt_server *server) {
+	float h = server->volume_reveal_h > 1.0f ? server->volume_reveal_h : (float)volume_target_h(server);
+	return server->volume_y > 1.0f - h;
 }
 
-/* A finger under the banner's output row: a noise control, or another output. */
-static void volume_open_tap(struct zt_server *server, double x, double y) {
-	if (server->volume_noise_y >= 0 && y >= server->volume_noise_y + 8 && y < server->volume_noise_y + 62) {
-		for (int m = 0; m < 3; m++) {
-			if (x < server->volume_noise_x[m] || x >= server->volume_noise_x[m + 1]) continue;
-			hap(server, HAP_TAP, HG_SYSTEM);
-			snprintf(server->bt_mode, sizeof(server->bt_mode), "%s", BT_MODES[m]);
-			server->bt_mode_ms = now_ms() | 1;
-			run_detached("ztos-bt-state", "mode", BT_MODES[m], NULL);
-		}
-	} else if (server->volume_outs_y >= 0 && y >= server->volume_outs_y + 34) {
-		int k = (int)((y - server->volume_outs_y - 34) / OUTPUT_ROW_H);
-		if (k < server->volume_n_outs) {
-			hap(server, HAP_TAP, HG_SYSTEM);
-			output_pick(server, server->volume_outs[k]);
-		}
+static double volume_cur_vis_h(const struct zt_server *server) {
+	double h = server->volume_reveal_h > 1.0f ? server->volume_reveal_h : volume_target_h(server);
+	double bottom = (double)server->volume_y + h;
+	return bottom > 0.0 ? bottom : 0.0;
+}
+
+static void volume_linger(struct zt_server *server, int ms) {
+	if (!server->volume_timer) return;
+	if (server->volume_touch_mode == VOL_TOUCH_RING_SLIDER ||
+			server->volume_touch_mode == VOL_TOUCH_MEDIA_SLIDER ||
+			server->volume_touch_mode == VOL_TOUCH_BTN) {
+		wl_event_source_timer_update(server->volume_timer, 0);
+		return;
+	}
+	int want = ms > 0 ? ms : (server->volume_bt_open ? VOLUME_BT_DISMISS_MS : VOLUME_DISMISS_MS);
+	if (server->volume_bt_open && want < VOLUME_BT_DISMISS_MS) want = VOLUME_BT_DISMISS_MS;
+	wl_event_source_timer_update(server->volume_timer, want);
+}
+
+/* Crisp WP 8.1 monochrome vector icons for the volume overlay. */
+static void draw_wp_bell(cairo_t *cr, double cx, double cy, double s, bool slashed) {
+	double u = s * 0.5;
+	cairo_save(cr);
+	cairo_translate(cr, cx, cy);
+	/* Bell dome + flared rim */
+	cairo_new_path(cr);
+	cairo_move_to(cr, -u * 0.72, u * 0.42);
+	cairo_line_to(cr, -u * 0.52, u * 0.10);
+	cairo_line_to(cr, -u * 0.50, -u * 0.22);
+	cairo_curve_to(cr, -u * 0.50, -u * 0.62, -u * 0.28, -u * 0.80, 0, -u * 0.80);
+	cairo_curve_to(cr, u * 0.28, -u * 0.80, u * 0.50, -u * 0.62, u * 0.50, -u * 0.22);
+	cairo_line_to(cr, u * 0.52, u * 0.10);
+	cairo_line_to(cr, u * 0.72, u * 0.42);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	/* Top loop nub */
+	cairo_arc(cr, 0, -u * 0.86, u * 0.12, 0, 2 * M_PI);
+	cairo_fill(cr);
+	/* Bottom clapper */
+	cairo_arc(cr, 0, u * 0.54, u * 0.20, 0, M_PI);
+	cairo_fill(cr);
+	if (slashed) {
+		/* Background cutout behind diagonal slash */
+		cairo_set_source_rgb(cr, 0.1216, 0.1216, 0.1216);
+		cairo_set_line_width(cr, s * 0.18);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+		cairo_move_to(cr, -u * 0.80, -u * 0.78);
+		cairo_line_to(cr, u * 0.80, u * 0.78);
+		cairo_stroke(cr);
+		/* White diagonal slash */
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_set_line_width(cr, s * 0.095);
+		cairo_move_to(cr, -u * 0.78, -u * 0.76);
+		cairo_line_to(cr, u * 0.78, u * 0.76);
+		cairo_stroke(cr);
+	}
+	cairo_restore(cr);
+}
+
+static void draw_wp_vibrate(cairo_t *cr, double cx, double cy, double s) {
+	double u = s * 0.5;
+	cairo_save(cr);
+	cairo_translate(cr, cx, cy);
+	cairo_rotate(cr, M_PI / 4.0);
+	cairo_set_line_width(cr, s * 0.105);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	/* Three wavy vertical lines matching Windows Phone 8.1 Vibrate glyph */
+	double xs[3] = { -u * 0.44, 0.0, u * 0.44 };
+	double h[3]  = { u * 0.54, u * 0.76, u * 0.54 };
+	for (int i = 0; i < 3; i++) {
+		double x = xs[i], hy = h[i], amp = u * 0.17;
+		cairo_new_path(cr);
+		cairo_move_to(cr, x + amp * 0.5, -hy);
+		cairo_curve_to(cr, x - amp, -hy * 0.45, x + amp, hy * 0.45, x - amp * 0.5, hy);
+		cairo_stroke(cr);
+	}
+	cairo_restore(cr);
+}
+
+static void draw_wp_music_note(cairo_t *cr, double cx, double cy, double s, bool slashed) {
+	double u = s * 0.5;
+	cairo_save(cr);
+	cairo_translate(cr, cx, cy);
+	/* Slanted oval notehead */
+	cairo_save(cr);
+	cairo_translate(cr, -u * 0.18, u * 0.46);
+	cairo_rotate(cr, -0.35);
+	cairo_scale(cr, 1.0, 0.70);
+	cairo_arc(cr, 0, 0, u * 0.34, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_restore(cr);
+	/* Vertical stem */
+	cairo_set_line_width(cr, s * 0.095);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+	cairo_move_to(cr, u * 0.10, u * 0.38);
+	cairo_line_to(cr, u * 0.10, -u * 0.76);
+	cairo_stroke(cr);
+	/* Curved flag */
+	cairo_new_path(cr);
+	cairo_move_to(cr, u * 0.08, -u * 0.80);
+	cairo_curve_to(cr, u * 0.55, -u * 0.62, u * 0.70, -u * 0.18, u * 0.48, u * 0.10);
+	cairo_curve_to(cr, u * 0.52, -u * 0.16, u * 0.36, -u * 0.42, u * 0.10, -u * 0.52);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	if (slashed) {
+		cairo_set_source_rgb(cr, 0.1216, 0.1216, 0.1216);
+		cairo_set_line_width(cr, s * 0.18);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+		cairo_move_to(cr, -u * 0.78, -u * 0.78);
+		cairo_line_to(cr, u * 0.78, u * 0.78);
+		cairo_stroke(cr);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_set_line_width(cr, s * 0.095);
+		cairo_move_to(cr, -u * 0.76, -u * 0.76);
+		cairo_line_to(cr, u * 0.76, u * 0.76);
+		cairo_stroke(cr);
+	}
+	cairo_restore(cr);
+}
+
+static void draw_wp_muted_speaker(cairo_t *cr, double cx, double cy, double s) {
+	double u = s * 0.5;
+	cairo_save(cr);
+	cairo_translate(cr, cx, cy);
+	/* Speaker body + cone */
+	cairo_new_path(cr);
+	cairo_move_to(cr, -u * 0.85, -u * 0.30);
+	cairo_line_to(cr, -u * 0.38, -u * 0.30);
+	cairo_line_to(cr, u * 0.10, -u * 0.72);
+	cairo_line_to(cr, u * 0.10, u * 0.72);
+	cairo_line_to(cr, -u * 0.38, u * 0.30);
+	cairo_line_to(cr, -u * 0.85, u * 0.30);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	/* Small X mark on right */
+	cairo_set_line_width(cr, s * 0.10);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+	cairo_move_to(cr, u * 0.34, -u * 0.24);
+	cairo_line_to(cr, u * 0.82, u * 0.24);
+	cairo_move_to(cr, u * 0.82, -u * 0.24);
+	cairo_line_to(cr, u * 0.34, u * 0.24);
+	cairo_stroke(cr);
+	cairo_restore(cr);
+}
+
+static void draw_wp_broadcast(cairo_t *cr, double cx, double cy, double s) {
+	double u = s * 0.5;
+	cairo_save(cr);
+	cairo_translate(cr, cx, cy);
+	cairo_arc(cr, 0, 0, u * 0.22, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_set_line_width(cr, s * 0.11);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	double rs[2] = { u * 0.52, u * 0.88 };
+	for (int i = 0; i < 2; i++) {
+		cairo_new_path(cr);
+		cairo_arc(cr, 0, 0, rs[i], -0.68, 0.68);
+		cairo_stroke(cr);
+		cairo_new_path(cr);
+		cairo_arc(cr, 0, 0, rs[i], M_PI - 0.68, M_PI + 0.68);
+		cairo_stroke(cr);
+	}
+	cairo_restore(cr);
+}
+
+static void draw_wp_chevron_alpha(cairo_t *cr, double cx, double cy, bool up, double alpha) {
+	if (alpha <= 0.005) return;
+	if (alpha > 1.0) alpha = 1.0;
+	double d = up ? -1.0 : 1.0;
+	cairo_save(cr);
+	cairo_set_source_rgba(cr, 1, 1, 1, alpha);
+	cairo_set_line_width(cr, 2.0);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+	cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+	cairo_move_to(cr, cx - 7.0, cy - d * 3.5);
+	cairo_line_to(cr, cx, cy + d * 3.5);
+	cairo_line_to(cr, cx + 7.0, cy - d * 3.5);
+	cairo_stroke(cr);
+	cairo_restore(cr);
+}
+
+static void draw_wp_chevron(cairo_t *cr, double cx, double cy, bool up) {
+	draw_wp_chevron_alpha(cr, cx, cy, up, 1.0);
+}
+
+/* Draw zero-padded large integer + smaller #8C8C8C denominator + #999999 label */
+static void draw_wp_vol_header_alpha(cairo_t *cr, int value, int max_val, const char *label,
+		double x, double y, double alpha) {
+	if (alpha <= 0.005) return;
+	if (alpha > 1.0) alpha = 1.0;
+	char num[16], den[16];
+	snprintf(num, sizeof(num), "%02d", value);
+	snprintf(den, sizeof(den), "/%d", max_val);
+	cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, alpha);
+	draw_text(cr, num, FONT_LIGHT, 29.0, x, y, 0, 0, false);
+	double num_w = text_width(num, FONT_LIGHT, 29.0);
+	cairo_set_source_rgba(cr, 0.549, 0.549, 0.549, alpha); /* #8C8C8C */
+	draw_text(cr, den, FONT_LIGHT, 14.5, x + num_w + 1.5, y + 14.5, 0, 0, false);
+	double den_w = text_width(den, FONT_LIGHT, 14.5);
+	cairo_set_source_rgba(cr, 0.600, 0.600, 0.600, alpha); /* #999999 */
+	draw_text(cr, label, FONT_LIGHT, 16.0, x + num_w + 1.5 + den_w + 10.0, y + 13.0, 0, 0, false);
+}
+
+static void draw_wp_vol_header(cairo_t *cr, int value, int max_val, const char *label,
+		double x, double y) {
+	draw_wp_vol_header_alpha(cr, value, max_val, label, x, y, 1.0);
+}
+
+static void draw_wp_slider(struct zt_server *server, cairo_t *cr,
+		double track_x, double cy, double track_w, double frac) {
+	if (frac < 0.0) frac = 0.0;
+	if (frac > 1.0) frac = 1.0;
+	double track_y = cy - VOL_TRACK_H * 0.5;
+	double thumb_x = track_x + frac * (track_w - VOL_THUMB_W);
+	/* Unfilled track (#666666), sharp 90 deg corners */
+	cairo_set_source_rgb(cr, 0.400, 0.400, 0.400);
+	cairo_rectangle(cr, track_x, track_y, track_w, VOL_TRACK_H);
+	cairo_fill(cr);
+	/* Active accent fill to the left of thumb (zero fill when frac == 0) */
+	if (thumb_x > track_x + 0.5) {
+		set_rgb(cr, server->accent);
+		cairo_rectangle(cr, track_x, track_y, thumb_x - track_x, VOL_TRACK_H);
+		cairo_fill(cr);
+	}
+	/* Sharp vertical pure white rectangular thumb */
+	cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+	cairo_rectangle(cr, round(thumb_x), round(cy - VOL_THUMB_H * 0.5), VOL_THUMB_W, VOL_THUMB_H);
+	cairo_fill(cr);
+}
+
+static void draw_wp_ring_icon(cairo_t *cr, int ring10, bool vibe_on) {
+	cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+	if (ring10 > 0) {
+		draw_wp_bell(cr, 28.0, VOL_RING_CY, 22.0, false);
+	} else if (vibe_on) {
+		draw_wp_vibrate(cr, 28.0, VOL_RING_CY, 23.0);
+	} else {
+		draw_wp_bell(cr, 28.0, VOL_RING_CY, 22.0, true);
 	}
 }
 
-/* (the volume and notification banners span the apps' area of the view) */
-static void draw_volume(struct zt_server *server) {
-	cairo_t *cr;
-	struct output_entry out[MAX_OUTPUTS];
+static void draw_wp_footer(struct zt_server *server, cairo_t *cr, double w, int ring10, double alpha) {
+	if (alpha <= 0.005) return;
+	if (alpha > 1.0) alpha = 1.0;
+	if (alpha < 0.995) cairo_push_group(cr);
+	bool silent_on = (ring10 == 0);
+	if (silent_on) set_rgb(cr, server->accent);
+	else cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+	draw_wp_muted_speaker(cr, 25.0, VOL_FOOTER_CY, 16.0);
+	draw_text(cr, silent_on ? "SILENT MODE ON" : "SILENT MODE OFF",
+		FONT_SEMIBOLD, 11.5, 41.0, VOL_FOOTER_CY - 7.5, w * 0.45 - 41.0, 0, false);
+
+	double ss_x = w * 0.47;
+	cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+	draw_icon(cr, "gear", ss_x + 7.5, VOL_FOOTER_CY, 15.0);
+	draw_text(cr, "SOUND SETTINGS",
+		FONT_SEMIBOLD, 11.5, ss_x + 21.0, VOL_FOOTER_CY - 7.5, w - 50.0 - (ss_x + 21.0), 0, false);
+
+	draw_wp_chevron(cr, w - 28.0, VOL_FOOTER_CY, true);
+	if (alpha < 0.995) {
+		cairo_pop_group_to_source(cr);
+		cairo_paint_with_alpha(cr, alpha);
+	}
+}
+
+static void draw_wp_media_controls(struct zt_server *server, cairo_t *cr, double w) {
+	/* State B: 3 circular outlined transport buttons, left-aligned */
+	bool enabled[3] = {
+		server->media_can_prev,
+		server->media_can_play,
+		server->media_can_next,
+	};
+	for (int k = 0; k < 3; k++) {
+		double cx = VOL_PAD + VOL_BTN_R + k * VOL_BTN_STEP;
+		double cy = VOL_BTN_CY;
+		bool pressed = (server->volume_btn_pressed == k) && enabled[k];
+		if (pressed) {
+			set_rgb(cr, server->accent);
+			cairo_arc(cr, cx, cy, VOL_BTN_R, 0, 2 * M_PI);
+			cairo_fill(cr);
+			cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+		} else if (enabled[k]) {
+			cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+			cairo_set_line_width(cr, 2.2);
+			cairo_arc(cr, cx, cy, VOL_BTN_R - 1.1, 0, 2 * M_PI);
+			cairo_stroke(cr);
+		} else {
+			/* Disabled: dimmed #666666 circle and glyph */
+			cairo_set_source_rgb(cr, 0.400, 0.400, 0.400);
+			cairo_set_line_width(cr, 2.2);
+			cairo_arc(cr, cx, cy, VOL_BTN_R - 1.1, 0, 2 * M_PI);
+			cairo_stroke(cr);
+		}
+		/* Glyph */
+		if (k == 1 && server->media_playing) {
+			cairo_rectangle(cr, cx - 7.0, cy - 8.5, 4.8, 17.0);
+			cairo_rectangle(cr, cx + 2.2, cy - 8.5, 4.8, 17.0);
+			cairo_fill(cr);
+		} else if (k == 1) {
+			cairo_move_to(cr, cx - 5.5, cy - 9.0);
+			cairo_line_to(cr, cx + 9.0, cy);
+			cairo_line_to(cr, cx - 5.5, cy + 9.0);
+			cairo_close_path(cr);
+			cairo_fill(cr);
+		} else {
+			/* |<< (k=0, d=-1) and >>| (k=2, d=+1): optically centered in circle */
+			double d = (k == 0) ? -1.0 : 1.0;
+			double ocx = cx - d * 1.1;
+			for (int j = 0; j < 2; j++) {
+				double x0 = ocx - d * 7.8 + d * j * 7.8;
+				cairo_move_to(cr, x0, cy - 6.8);
+				cairo_line_to(cr, x0 + d * 7.8, cy);
+				cairo_line_to(cr, x0, cy + 6.8);
+				cairo_close_path(cr);
+			}
+			double bar_x = (d < 0) ? (ocx - 10.0) : (ocx + 7.8);
+			cairo_rectangle(cr, bar_x, cy - 6.8, 2.2, 13.6);
+			cairo_fill(cr);
+		}
+	}
+
+	/* Now Playing 2-line metadata block */
+	double tx = VOL_PAD;
+	double max_tw = w - 2.0 * VOL_PAD;
+	if (server->media_is_stream) {
+		cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+		draw_wp_broadcast(cr, tx + 9.0, 115.0, 18.0);
+		tx += 24.0;
+		max_tw -= 24.0;
+	}
+	cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+	draw_text(cr, server->media_title[0] ? server->media_title : "Unknown",
+		FONT_SEMIBOLD, 15.0, tx, 105.0, max_tw, 0, false);
+	if (server->media_artist[0]) {
+		cairo_set_source_rgb(cr, 0.800, 0.800, 0.800); /* #CCCCCC */
+		draw_text(cr, server->media_artist,
+			FONT_REGULAR, 13.0, VOL_PAD, 125.0, w - 2.0 * VOL_PAD, 0, false);
+	}
+}
+
+static double volume_trans_cur_base_h(const struct zt_server *server) {
+	if (server->volume_trans_mode == VOL_TRANS_NONE) return volume_base_h(server);
+	double p = server->volume_trans_p;
+	return server->volume_trans_from_base_h + p * (server->volume_trans_to_base_h - server->volume_trans_from_base_h);
+}
+
+static double volume_trans_cur_h(const struct zt_server *server) {
+	if (server->volume_trans_mode == VOL_TRANS_NONE) return volume_target_h(server);
+	double p = server->volume_trans_p;
+	return server->volume_trans_from_h + p * (server->volume_trans_to_h - server->volume_trans_from_h);
+}
+
+static void draw_wp_bt_row(struct zt_server *server, cairo_t *cr, double w, double oy,
+		const struct output_entry *out, int n_out, int cur) {
+	double right = w - VOL_PAD;
+	bool bt = cur >= 0 && output_is_bluetooth(&out[cur]);
+	bool headset = bt_charge_shown(server, cur >= 0 ? &out[cur] : NULL);
+	const char *label = cur >= 0 ? output_label(&out[cur]) :
+		(server->bt_name[0] ? server->bt_name : "phone");
+	cairo_set_source_rgb(cr, 0.20, 0.20, 0.20);
+	cairo_rectangle(cr, VOL_PAD, oy, w - 2.0 * VOL_PAD, 1.0);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+	draw_icon(cr, (bt || cur < 0) ? "headphones" : "speaker", VOL_PAD + 10.0, oy + OUTPUT_H * 0.5, 19.0);
+	if (!server->locked) {
+		draw_wp_chevron(cr, w - 28.0, oy + OUTPUT_H * 0.5, server->volume_bt_open);
+		right -= 30.0;
+	}
+	if (headset && !server->volume_bt_open) {
+		char text[16];
+		snprintf(text, sizeof(text), "%d%%", bt_charge(server));
+		right -= text_width(text, FONT_REGULAR, 13.5);
+		draw_text(cr, text, FONT_REGULAR, 13.5, right, oy + 13.0, 0, 0, false);
+		if (!bt && cur >= 0) {
+			right -= 14.0;
+			draw_icon(cr, "headphones", right, oy + OUTPUT_H * 0.5, 15.0);
+			right -= 8.0;
+		}
+		right -= 10.0;
+	}
+	draw_text(cr, label, FONT_REGULAR, 14.5, VOL_PAD + 29.0, oy + 12.0, right - (VOL_PAD + 29.0), 0, false);
+}
+
+static uint64_t vol_hash_init(void) {
+	return 14695981039346656037ULL;
+}
+
+static uint64_t vol_hash_u64(uint64_t h, uint64_t v) {
+	for (int i = 0; i < 8; i++) {
+		h ^= (v >> (i * 8)) & 0xffu;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static uint64_t vol_hash_str(uint64_t h, const char *s) {
+	for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+		h ^= *p;
+		h *= 1099511628211ULL;
+	}
+	h ^= 0xffu;
+	h *= 1099511628211ULL;
+	return h;
+}
+
+static uint64_t vol_hash_f64(uint64_t h, double d) {
+	uint64_t u = 0;
+	memcpy(&u, &d, sizeof(u));
+	return vol_hash_u64(h, u);
+}
+
+static uint64_t vol_hash_done(uint64_t h) {
+	return h ? h : 1ULL;
+}
+
+static int outputs_read_cur(struct output_entry *out, int *cur_out) {
 	int n_out = outputs_read(out), cur = -1;
 	for (int i = 0; i < n_out; i++) {
 		if (out[i].current) cur = i;
 	}
-	volume_lay_out(server, out, n_out, cur);
-	double height = banner_h(server);
-	struct zt_buffer *buffer = zt_buffer_create(server, area_w(server), height, &cr);
-	struct panel_ink c = panel_ink(server);
-	double panel = c.panel, ink = c.ink, grey = c.grey, grey2 = c.grey2, track = c.track, rule = c.rule;
-	cairo_set_source_rgb(cr, panel, panel, panel);
-	cairo_paint(cr);
-	char text[16];
-	int level = server->volume_is_media ? server->volume : server->ring_volume;
-	snprintf(text, sizeof(text), "%02d/%d", level, VOLUME_MAX);
-	cairo_set_source_rgb(cr, ink, ink, ink);
-	draw_text(cr, text, FONT_SEMILIGHT, 26, 16, 8, 0, 0, false);
-	cairo_set_source_rgb(cr, grey, grey, grey);
-	draw_text(cr, server->volume_is_media ? "media + apps" : (level ? "ringer + notifications" : "vibrate"), FONT_REGULAR, 12, 108, 20, 0, 0, false);
-	cairo_set_source_rgb(cr, track, track, track);
-	cairo_rectangle(cr, 16, VOLUME_H - 9, area_w(server) - 32, 3);
-	cairo_fill(cr);
-	set_rgb(cr, server->accent);
-	cairo_rectangle(cr, 16, VOLUME_H - 9, (area_w(server) - 32) * level / (double)VOLUME_MAX, 3);
-	cairo_fill(cr);
-	if (volume_media_h(server) > 0) {
-		/* What is playing, as the phone has it under the volume: the track
-		 * and who it is by, and to the right back, play or pause, on. */
-		double y = VOLUME_H, bw = 46, bx = area_w(server) - 16 - 3 * bw, cy = y + 30;
-		cairo_set_source_rgb(cr, ink, ink, ink);
-		draw_text(cr, server->media_title[0] ? server->media_title : "Unknown", FONT_SEMIBOLD, 14.5,
-			16, y + 10, bx - 28, 0, false);
-		cairo_set_source_rgb(cr, grey2, grey2, grey2);
-		draw_text(cr, server->media_artist, FONT_REGULAR, 12.5, 16, y + 31, bx - 28, 0, false);
-		cairo_set_source_rgb(cr, ink, ink, ink);
-		for (int k = 0; k < 3; k++) {
-			double cx = bx + bw * k + bw / 2;
-			if (k == 1 && server->media_playing) {
-				cairo_rectangle(cr, cx - 7, cy - 9, 5, 18);
-				cairo_rectangle(cr, cx + 2, cy - 9, 5, 18);
-			} else if (k == 1) {
-				cairo_move_to(cr, cx - 6, cy - 10);
-				cairo_line_to(cr, cx + 9, cy);
-				cairo_line_to(cr, cx - 6, cy + 10);
-				cairo_close_path(cr);
-			} else {
-				/* two triangles and a bar: back to the left, on to the right */
-				double d = k == 0 ? -1 : 1;
-				for (int j = 0; j < 2; j++) {
-					double x0 = cx - d * 9 + d * j * 8;
-					cairo_move_to(cr, x0, cy - 7);
-					cairo_line_to(cr, x0 + d * 8, cy);
-					cairo_line_to(cr, x0, cy + 7);
-					cairo_close_path(cr);
-				}
-				cairo_rectangle(cr, cx + d * 8 - 1, cy - 7, 2, 14);
-			}
-			cairo_fill(cr);
+	if (cur_out) *cur_out = cur;
+	return n_out;
+}
+
+static bool volume_outputs_changed(struct zt_server *server) {
+	char path[256];
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	snprintf(path, sizeof(path), "%s/ztos-outputs", runtime ? runtime : "/tmp");
+	struct stat st;
+	if (stat(path, &st) != 0) {
+		if (server->volume_outputs_mtime_sec == 0 && server->volume_outputs_mtime_nsec == 0 &&
+				server->volume_outputs_size == 0) {
+			return false;
 		}
+		server->volume_outputs_mtime_sec = 0;
+		server->volume_outputs_mtime_nsec = 0;
+		server->volume_outputs_size = 0;
+		return true;
 	}
-	/* where it plays, its charge, and the arrow to what is under it */
-	double oy = VOLUME_H + volume_media_h(server), right = area_w(server) - 16;
+	bool changed = (st.st_mtim.tv_sec != server->volume_outputs_mtime_sec ||
+		st.st_mtim.tv_nsec != server->volume_outputs_mtime_nsec ||
+		st.st_size != server->volume_outputs_size);
+	server->volume_outputs_mtime_sec = st.st_mtim.tv_sec;
+	server->volume_outputs_mtime_nsec = st.st_mtim.tv_nsec;
+	server->volume_outputs_size = st.st_size;
+	return changed;
+}
+
+static void volume_release_layers(struct zt_server *server) {
+	wp81_layer_free(server, &server->volume_layer);
+	wp81_layer_free(server, &server->vol_bg_layer);
+	wp81_layer_free(server, &server->vol_hdr_ring);
+	wp81_layer_free(server, &server->vol_hdr_media);
+	wp81_layer_free(server, &server->vol_chev);
+	wp81_layer_free(server, &server->vol_sliders_body);
+	wp81_layer_free(server, &server->vol_footer);
+	wp81_layer_free(server, &server->vol_media_ctrl);
+	wp81_layer_free(server, &server->vol_bt_row);
+	wp81_layer_free(server, &server->vol_bt_body);
+	server->vol_bt_body_h = 0.0;
+	server->vol_hdr_ring_key = 0;
+	server->vol_hdr_media_key = 0;
+	server->vol_sliders_key = 0;
+	server->vol_footer_key = 0;
+	server->vol_media_ctrl_key = 0;
+	server->vol_bt_row_key = 0;
+	server->vol_bt_body_key = 0;
+	server->vol_chev_key = 0;
+	server->volume_base_from_subs = false;
+	server->volume_trans_settled = false;
+}
+
+static void volume_bake_bt_row(struct zt_server *server, const struct output_entry *out,
+		int n_out, int cur) {
+	double w = area_w(server);
 	bool bt = cur >= 0 && output_is_bluetooth(&out[cur]);
-	cairo_set_source_rgb(cr, rule, rule, rule);
-	cairo_rectangle(cr, 16, oy, area_w(server) - 32, 1);
-	cairo_fill(cr);
-	cairo_set_source_rgb(cr, ink, ink, ink);
-	draw_icon(cr, bt ? "headphones" : "speaker", 16 + 9, oy + OUTPUT_H / 2, 18);
 	bool headset = bt_charge_shown(server, cur >= 0 ? &out[cur] : NULL);
-	if ((bt || headset || n_out > 1) && !server->locked) {
-		double d = server->volume_open ? -1 : 1, ax = right - 6, ay = oy + OUTPUT_H / 2.0;
-		cairo_set_line_width(cr, 1.6);
-		cairo_move_to(cr, ax - 5, ay - d * 2.5);
-		cairo_line_to(cr, ax, ay + d * 2.5);
-		cairo_line_to(cr, ax + 5, ay - d * 2.5);
-		cairo_stroke(cr);
-		right -= 24;
+	const char *label = cur >= 0 ? output_label(&out[cur]) :
+		(server->bt_name[0] ? server->bt_name : "phone");
+	uint64_t h = vol_hash_init();
+	h = vol_hash_f64(h, w);
+	h = vol_hash_f64(h, server->scale);
+	h = vol_hash_u64(h, (uint64_t)((server->locked ? 1 : 0) |
+		(server->volume_bt_open ? 2 : 0) |
+		(bt ? 4 : 0) | (headset ? 8 : 0) | (cur >= 0 ? 16 : 0)));
+	h = vol_hash_u64(h, (uint64_t)(headset ? bt_charge(server) : -1));
+	h = vol_hash_str(h, label);
+	uint64_t key = vol_hash_done(h);
+	if (server->vol_bt_row.tex && server->vol_bt_row_key == key) return;
+	cairo_t *cr;
+	struct zt_buffer *buf = zt_buffer_create(server, w, OUTPUT_H, &cr);
+	cairo_set_source_rgb(cr, 0.1216, 0.1216, 0.1216);
+	cairo_paint(cr);
+	draw_wp_bt_row(server, cr, w, 0.0, out, n_out, cur);
+	zt_buffer_show(server, &server->vol_bt_row, buf, cr, w, OUTPUT_H);
+	server->vol_bt_row_key = key;
+}
+
+static void volume_bake_bt_body(struct zt_server *server, const struct output_entry *out,
+		int n_out, int cur, double base, double body_h) {
+	if (body_h <= 1.0) {
+		server->vol_bt_body_h = 0.0;
+		return;
 	}
-	if (headset && !server->volume_open) {
-		snprintf(text, sizeof(text), "%d%%", bt_charge(server));
-		right -= text_width(text, FONT_REGULAR, 13.5);
-		draw_text(cr, text, FONT_REGULAR, 13.5, right, oy + 13, 0, 0, false);
-		if (!bt) {
-			right -= 14;	/* the headset's, not that of the output named here */
-			draw_icon(cr, "headphones", right, oy + OUTPUT_H / 2, 15);
-			right -= 8;
+	double w = area_w(server);
+	uint64_t h = vol_hash_init();
+	h = vol_hash_f64(h, w);
+	h = vol_hash_f64(h, server->scale);
+	h = vol_hash_f64(h, body_h);
+	h = vol_hash_u64(h, server->accent);
+	h = vol_hash_u64(h, (uint64_t)(server->bt_left + 1));
+	h = vol_hash_u64(h, (uint64_t)(server->bt_right + 1));
+	h = vol_hash_u64(h, (uint64_t)(server->bt_case + 1));
+	h = vol_hash_u64(h, (uint64_t)(server->bt_battery + 1));
+	h = vol_hash_u64(h, (uint64_t)(cur + 1));
+	h = vol_hash_u64(h, (uint64_t)(server->volume_n_outs));
+	h = vol_hash_u64(h, (uint64_t)(server->volume_noise_y >= 0 ? 1 : 0));
+	h = vol_hash_u64(h, (uint64_t)(server->volume_outs_y >= 0 ? 1 : 0));
+	h = vol_hash_str(h, server->bt_name);
+	h = vol_hash_str(h, server->bt_charging);
+	h = vol_hash_str(h, server->bt_mode);
+	for (int k = 0; k < server->volume_n_outs; k++) {
+		h = vol_hash_str(h, server->volume_outs[k]);
+	}
+	for (int i = 0; i < n_out; i++) {
+		h = vol_hash_u64(h, out[i].current ? 1 : 0);
+		h = vol_hash_str(h, out[i].name);
+		h = vol_hash_str(h, out[i].desc);
+	}
+	uint64_t key = vol_hash_done(h);
+	if (server->vol_bt_body.tex && server->vol_bt_body_key == key &&
+			fabs(server->vol_bt_body_h - body_h) <= 0.5) {
+		return;
+	}
+	const struct panel_ink c = { 0.1216, 1.0, 0.60, 0.62, 0.25, 0.20, false };
+	cairo_t *cr;
+	struct zt_buffer *buf = zt_buffer_create(server, w, body_h, &cr);
+	cairo_set_source_rgb(cr, 0.1216, 0.1216, 0.1216);
+	cairo_paint(cr);
+	cairo_save(cr);
+	cairo_translate(cr, 0.0, -(base + OUTPUT_H));
+	draw_volume_bt_open(server, cr, &c, out, n_out, cur);
+	cairo_restore(cr);
+	zt_buffer_show(server, &server->vol_bt_body, buf, cr, w, body_h);
+	server->vol_bt_body_h = body_h;
+	server->vol_bt_body_key = key;
+}
+
+static void volume_ensure_bg(struct zt_server *server) {
+	if (server->vol_bg_layer.tex) return;
+	cairo_t *cr;
+	struct zt_buffer *buf = zt_buffer_create(server, 8.0, 8.0, &cr);
+	cairo_set_source_rgb(cr, 0.1216, 0.1216, 0.1216);
+	cairo_paint(cr);
+	zt_buffer_show(server, &server->vol_bg_layer, buf, cr, 8.0, 8.0);
+}
+
+/* Pre-bake only dirty static sub-layers when a volume transition begins.
+ * Every frame of VOL_TRANS_EXPAND / COLLAPSE / BT_EXPAND / BT_COLLAPSE (and
+ * the settled resting state) then runs purely on the GPU with zero CPU paint
+ * and zero GL uploads. */
+static void volume_trans_bake(struct zt_server *server, int tmode) {
+	cairo_t *cr;
+	struct zt_buffer *buf;
+	double w = area_w(server);
+	int ring10 = ring_level_10(server);
+	int media30 = server->volume;
+	bool vibe_on = volume_vibrate_active(server);
+	double track_w = w - VOL_TRACK_X - VOL_PAD;
+	double r_frac = server->volume_dragging_ring ? (double)server->volume_drag_ring_frac
+		: (double)ring10 / (double)VOLUME_RING_MAX;
+	double m_frac = server->volume_dragging_media ? (double)server->volume_drag_media_frac
+		: (double)media30 / (double)VOLUME_MAX;
+
+	volume_ensure_bg(server);
+
+	struct output_entry out[MAX_OUTPUTS];
+	int cur = -1;
+	int n_out = outputs_read_cur(out, &cur);
+	/* Recompute BT row/drawer geometry (row_y, noise_y, outs_y, n_outs, ext)
+	 * against the new volume_base_h() so vol_bt_body never uses stale offsets
+	 * when expanding/collapsing sliders with the earbud drawer open. */
+	volume_bt_lay_out(server, out, n_out, cur);
+	if (tmode == VOL_TRANS_BT_COLLAPSE) {
+		server->volume_trans_to_h = (float)(volume_base_h(server) +
+			(server->volume_bt_has_row ? OUTPUT_H : 0.0));
+	} else {
+		server->volume_trans_to_h = (float)(volume_base_h(server) + server->volume_ext);
+	}
+
+	if (tmode == VOL_TRANS_EXPAND || tmode == VOL_TRANS_COLLAPSE) {
+		uint64_t ck = vol_hash_done(vol_hash_f64(vol_hash_init(), server->scale));
+		if (!server->vol_chev.tex || server->vol_chev_key != ck) {
+			buf = zt_buffer_create(server, 32.0, 32.0, &cr);
+			draw_wp_chevron(cr, 16.0, 16.0, false);
+			zt_buffer_show(server, &server->vol_chev, buf, cr, 32.0, 32.0);
+			server->vol_chev_key = ck;
 		}
-		right -= 10;
+		uint64_t fk = vol_hash_done(vol_hash_u64(vol_hash_u64(
+			vol_hash_f64(vol_hash_f64(vol_hash_init(), w), server->scale),
+			server->accent), ring10 == 0 ? 1 : 0));
+		if (!server->vol_footer.tex || server->vol_footer_key != fk) {
+			buf = zt_buffer_create(server, w, 50.0, &cr);
+			cairo_translate(cr, 0.0, -VOL_FOOTER_Y);
+			draw_wp_footer(server, cr, w, ring10, 1.0);
+			zt_buffer_show(server, &server->vol_footer, buf, cr, w, 50.0);
+			server->vol_footer_key = fk;
+		}
+
+		bool media_hdr = (tmode == VOL_TRANS_EXPAND) ?
+			server->volume_trans_was_media_hdr : server->volume_trans_is_media_hdr;
+		if (media_hdr) {
+			uint64_t hk = vol_hash_done(vol_hash_u64(
+				vol_hash_f64(vol_hash_f64(vol_hash_init(), w), server->scale),
+				(uint64_t)media30));
+			if (!server->vol_hdr_media.tex || server->vol_hdr_media_key != hk) {
+				buf = zt_buffer_create(server, w, 48.0, &cr);
+				draw_wp_vol_header(cr, media30, VOLUME_MAX, "Media + Apps", VOL_PAD, 8.0);
+				zt_buffer_show(server, &server->vol_hdr_media, buf, cr, w, 48.0);
+				server->vol_hdr_media_key = hk;
+			}
+		} else {
+			uint64_t hk = vol_hash_done(vol_hash_u64(
+				vol_hash_f64(vol_hash_f64(vol_hash_init(), w), server->scale),
+				(uint64_t)ring10));
+			if (!server->vol_hdr_ring.tex || server->vol_hdr_ring_key != hk) {
+				buf = zt_buffer_create(server, w, 48.0, &cr);
+				draw_wp_vol_header(cr, ring10, VOLUME_RING_MAX, "Ringer + Notifications", VOL_PAD, VOL_RING_HDR_Y);
+				zt_buffer_show(server, &server->vol_hdr_ring, buf, cr, w, 48.0);
+				server->vol_hdr_ring_key = hk;
+			}
+		}
+
+		if (tmode == VOL_TRANS_EXPAND) {
+			uint64_t sk = vol_hash_init();
+			sk = vol_hash_f64(sk, w);
+			sk = vol_hash_f64(sk, server->scale);
+			sk = vol_hash_u64(sk, server->accent);
+			sk = vol_hash_u64(sk, (uint64_t)((media_hdr ? 1 : 0) | (vibe_on ? 2 : 0)));
+			sk = vol_hash_u64(sk, (uint64_t)ring10);
+			sk = vol_hash_u64(sk, (uint64_t)media30);
+			sk = vol_hash_f64(sk, r_frac);
+			sk = vol_hash_f64(sk, m_frac);
+			sk = vol_hash_done(sk);
+			if (!server->vol_sliders_body.tex || server->vol_sliders_key != sk) {
+				buf = zt_buffer_create(server, w, 172.0, &cr);
+				if (media_hdr) {
+					draw_wp_vol_header(cr, ring10, VOLUME_RING_MAX, "Ringer + Notifications", VOL_PAD, VOL_RING_HDR_Y);
+					draw_wp_ring_icon(cr, ring10, vibe_on);
+					draw_wp_slider(server, cr, VOL_TRACK_X, VOL_RING_CY, track_w, r_frac);
+					cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+					draw_wp_music_note(cr, 28.0, VOL_MEDIA_CY, 23.0, media30 == 0);
+					draw_wp_slider(server, cr, VOL_TRACK_X, VOL_MEDIA_CY, track_w, m_frac);
+				} else {
+					draw_wp_ring_icon(cr, ring10, vibe_on);
+					draw_wp_slider(server, cr, VOL_TRACK_X, VOL_RING_CY, track_w, r_frac);
+					draw_wp_vol_header(cr, media30, VOLUME_MAX, "Media + Apps", VOL_PAD, VOL_MEDIA_HDR_Y);
+					cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+					draw_wp_music_note(cr, 28.0, VOL_MEDIA_CY, 23.0, media30 == 0);
+					draw_wp_slider(server, cr, VOL_TRACK_X, VOL_MEDIA_CY, track_w, m_frac);
+				}
+				zt_buffer_show(server, &server->vol_sliders_body, buf, cr, w, 172.0);
+				server->vol_sliders_key = sk;
+			}
+		} else if (server->media) {
+			uint64_t mk = vol_hash_init();
+			mk = vol_hash_f64(mk, w);
+			mk = vol_hash_f64(mk, server->scale);
+			mk = vol_hash_u64(mk, server->accent);
+			mk = vol_hash_u64(mk, (uint64_t)((server->media_playing ? 1 : 0) |
+				(server->media_can_prev ? 2 : 0) | (server->media_can_play ? 4 : 0) |
+				(server->media_can_next ? 8 : 0) | (server->media_is_stream ? 16 : 0)));
+			mk = vol_hash_u64(mk, (uint64_t)(server->volume_btn_pressed + 1));
+			mk = vol_hash_str(mk, server->media_title);
+			mk = vol_hash_str(mk, server->media_artist);
+			mk = vol_hash_done(mk);
+			if (!server->vol_media_ctrl.tex || server->vol_media_ctrl_key != mk) {
+				buf = zt_buffer_create(server, w, 104.0, &cr);
+				cairo_translate(cr, 0.0, -50.0);
+				draw_wp_media_controls(server, cr, w);
+				zt_buffer_show(server, &server->vol_media_ctrl, buf, cr, w, 104.0);
+				server->vol_media_ctrl_key = mk;
+			}
+		}
 	}
-	draw_text(cr, cur >= 0 ? output_label(&out[cur]) : "phone", FONT_REGULAR, 13.5, 42, oy + 13, right - 42, 0, false);
-	if (server->volume_open) draw_volume_open(server, cr, &c, out, n_out, cur);
-	zt_buffer_show(server, &server->volume_layer, buffer, cr, area_w(server), height);
+
+	if (server->volume_bt_has_row) {
+		volume_bake_bt_row(server, out, n_out, cur);
+		if (tmode == VOL_TRANS_BT_EXPAND ||
+				((tmode == VOL_TRANS_EXPAND || tmode == VOL_TRANS_COLLAPSE) && server->volume_bt_open)) {
+			volume_bake_bt_body(server, out, n_out, cur, volume_base_h(server), server->volume_ext - OUTPUT_H);
+		}
+	} else if (server->vol_bt_body.tex) {
+		wp81_layer_free(server, &server->vol_bt_body);
+		server->vol_bt_body_h = 0.0;
+		server->vol_bt_body_key = 0;
+	}
+}
+
+/* Draw the State A/B <-> C sub-layers at eased progress `bp` (0..1). */
+static void draw_volume_base_subs(struct zt_server *server, int base_mode, double bp,
+		float x, float w, float top, float c_top, float c_base) {
+	if (base_mode == VOL_TRANS_EXPAND) {
+		bool media_hdr = server->volume_trans_was_media_hdr;
+		if (media_hdr) {
+			double sliders_dy = -(1.0 - bp) * 166.0;
+			layer_draw_clip_y(server, &server->vol_sliders_body, x, top + (float)sliders_dy, c_top, c_base, 1.0f, false);
+			double hdr_y = 8.0 + bp * (VOL_MEDIA_HDR_Y - 8.0);
+			layer_draw_clip_y(server, &server->vol_hdr_media, x, top + (float)(hdr_y - 8.0), c_top, c_base, 1.0f, false);
+			float chev_a = (float)(1.0 - bp / 0.65);
+			layer_draw_clip_y(server, &server->vol_chev, x + w - 44.0f, top + (float)(hdr_y + 3.0), c_top, c_base, chev_a, false);
+		} else {
+			layer_draw_clip_y(server, &server->vol_hdr_ring, x, top, c_top, c_base, 1.0f, false);
+			float chev_a = (float)(1.0 - bp / 0.45);
+			layer_draw_clip_y(server, &server->vol_chev, x + w - 44.0f, top + 11.0f, c_top, c_base, chev_a, false);
+			double sliders_dy = -(1.0 - bp) * 120.0;
+			layer_draw_clip_y(server, &server->vol_sliders_body, x, top + (float)sliders_dy, top + 44.0f, c_base, 1.0f, false);
+		}
+		float foot_a = (bp <= 0.78) ? 0.0f : (bp >= 0.95 ? 1.0f : (float)((bp - 0.78) / 0.17));
+		layer_draw_clip_y(server, &server->vol_footer, x, top + (float)VOL_FOOTER_Y, c_top, c_base, foot_a, false);
+	} else if (base_mode == VOL_TRANS_COLLAPSE) {
+		bool media_hdr = server->volume_trans_is_media_hdr;
+		if (server->media) {
+			layer_draw_clip_y(server, &server->vol_media_ctrl, x, top + 50.0f, c_top, c_base, 1.0f, false);
+		}
+		if (media_hdr) {
+			double hdr_y = VOL_MEDIA_HDR_Y + bp * (8.0 - VOL_MEDIA_HDR_Y);
+			layer_draw_clip_y(server, &server->vol_hdr_media, x, top + (float)(hdr_y - 8.0), c_top, c_base, 1.0f, false);
+			layer_draw_clip_y(server, &server->vol_chev, x + w - 44.0f, top + (float)(hdr_y + 3.0), c_top, c_base, 1.0f, false);
+		} else {
+			layer_draw_clip_y(server, &server->vol_hdr_ring, x, top, c_top, c_base, 1.0f, false);
+			float chev_a = (bp <= 0.35) ? 0.0f : (bp >= 0.85 ? 1.0f : (float)((bp - 0.35) / 0.50));
+			layer_draw_clip_y(server, &server->vol_chev, x + w - 44.0f, top + 11.0f, c_top, c_base, chev_a, false);
+		}
+		float foot_a = (float)(1.0 - bp / 0.35);
+		layer_draw_clip_y(server, &server->vol_footer, x, top + (float)VOL_FOOTER_Y, c_top, c_base, foot_a, false);
+	}
+}
+
+static void draw_vol_bg_band(struct zt_server *server, float x, float w, float y0, float y1) {
+	if (!server->vol_bg_layer.tex || y1 <= y0 + 0.5f) return;
+	float m[16];
+	mat_identity(m);
+	mat_translate(m, x, y0);
+	mat_scale(m, w, y1 - y0);
+	quad(server, GL_TEXTURE_2D, server->vol_bg_layer.tex, m, 1.0f, true, true,
+		2.0f / server->vol_bg_layer.tw, 2.0f / server->vol_bg_layer.th);
+}
+
+/* Pure GPU compositor for active AND settled WP 8.1 volume transitions.
+ * Uses opaque quads (blend disabled) wherever pixels fully cover #1F1F1F to
+ * cut memory bandwidth on low-end GPUs. */
+static void draw_volume_gpu_trans(struct zt_server *server) {
+	int tmode = server->volume_trans_mode;
+	double p = server->volume_trans_settled ? 1.0 : server->volume_trans_p;
+	if (p < 0.0) p = 0.0;
+	if (p > 1.0) p = 1.0;
+	float x = (float)area_x(server);
+	float w = (float)area_w(server);
+	double base_h = volume_trans_cur_base_h(server);
+	double cur_h = volume_trans_cur_h(server);
+	if (cur_h < 1.0) cur_h = 1.0;
+
+	float top = server->volume_y;
+	float bg_top = top > 0.0f ? 0.0f : top;
+	float c_top = top;
+	float c_base = top + (float)base_h;
+	float c_end = top + (float)cur_h;
+
+	bool use_base_subs = (tmode == VOL_TRANS_EXPAND || tmode == VOL_TRANS_COLLAPSE) ||
+		server->volume_base_from_subs;
+	if (use_base_subs) {
+		int bmode = (tmode == VOL_TRANS_EXPAND || tmode == VOL_TRANS_COLLAPSE) ?
+			tmode : server->volume_base_trans_mode;
+		double bp = (tmode == VOL_TRANS_EXPAND || tmode == VOL_TRANS_COLLAPSE) ? p : 1.0;
+		draw_vol_bg_band(server, x, w, bg_top, c_base);
+		draw_volume_base_subs(server, bmode, bp, x, w, top, c_top, c_base);
+	} else {
+		if (top > 0.0f) draw_vol_bg_band(server, x, w, 0.0f, top + 1.0f);
+		layer_draw_clip_y(server, &server->volume_layer, x, top, c_top, c_base, 1.0f, true);
+	}
+
+	/* PR #40 Bluetooth earbud status & output routing row + drawer */
+	if (server->volume_bt_has_row) {
+		layer_draw_clip_y(server, &server->vol_bt_row, x, c_base, c_top, c_end, 1.0f, true);
+		bool show_bt_body = server->volume_bt_open ||
+			(tmode == VOL_TRANS_BT_COLLAPSE && !server->volume_trans_settled);
+		if (show_bt_body && server->vol_bt_body.tex && server->vol_bt_body_h > 1.0 &&
+				cur_h > base_h + OUTPUT_H + 1.0) {
+			float bt_a = 1.0f;
+			if (tmode == VOL_TRANS_BT_EXPAND) {
+				bt_a = (p <= 0.35) ? 0.0f : (p >= 0.90 ? 1.0f : (float)((p - 0.35) / 0.55));
+			} else if (tmode == VOL_TRANS_BT_COLLAPSE) {
+				bt_a = (p >= 0.40) ? 0.0f : (float)(1.0 - p / 0.40);
+			}
+			float body_top = c_base + OUTPUT_H;
+			if (bt_a < 0.997f) {
+				draw_vol_bg_band(server, x, w, body_top, c_end);
+				layer_draw_clip_y(server, &server->vol_bt_body, x, body_top, body_top, c_end, bt_a, false);
+			} else {
+				layer_draw_clip_y(server, &server->vol_bt_body, x, body_top, body_top, c_end, 1.0f, true);
+			}
+		} else if (c_end > c_base + OUTPUT_H + 0.5f) {
+			draw_vol_bg_band(server, x, w, c_base + OUTPUT_H, c_end);
+		}
+	} else if (c_end > c_base + 0.5f) {
+		draw_vol_bg_band(server, x, w, c_base, c_end);
+	}
+}
+
+/* 1:1 Windows Phone 8.1 volume overlay renderer (States A, B, and C).
+ * Renders only the compact base (0..base_h) into server->volume_layer; the
+ * PR #40 BT row/drawer live in cached opaque sub-layers (vol_bt_row/body),
+ * cutting texture memory and redraw cost roughly in half when BT is open. */
+static void draw_volume(struct zt_server *server) {
+	cairo_t *cr;
+	struct output_entry out[MAX_OUTPUTS];
+	int cur = -1;
+	int n_out = outputs_read_cur(out, &cur);
+	volume_bt_lay_out(server, out, n_out, cur);
+	double w = area_w(server);
+	double base_h = volume_base_h(server);
+	if (base_h < 1.0) base_h = 1.0;
+
+	server->volume_trans_settled = false;
+	server->volume_base_from_subs = false;
+	server->volume_trans_mode = VOL_TRANS_NONE;
+
+	struct zt_buffer *buffer = zt_buffer_create(server, w, base_h, &cr);
+	/* Flat Dark Charcoal #1F1F1F surface, zero border radius, no gradients/shadows */
+	cairo_set_source_rgb(cr, 0.1216, 0.1216, 0.1216);
+	cairo_paint(cr);
+
+	int ring10 = ring_level_10(server);
+	int media30 = server->volume;
+	bool vibe_on = volume_vibrate_active(server);
+	double track_w = w - VOL_TRACK_X - VOL_PAD;
+	double r_frac = server->volume_dragging_ring ? (double)server->volume_drag_ring_frac
+		: (double)ring10 / (double)VOLUME_RING_MAX;
+	double m_frac = server->volume_dragging_media ? (double)server->volume_drag_media_frac
+		: (double)media30 / (double)VOLUME_MAX;
+
+	if (server->volume_open) {
+		/* ---- State C: Expanded Dual-Channel Sliders + Real-Device Footer ---- */
+		draw_wp_vol_header(cr, ring10, VOLUME_RING_MAX, "Ringer + Notifications", VOL_PAD, VOL_RING_HDR_Y);
+		draw_wp_ring_icon(cr, ring10, vibe_on);
+		draw_wp_slider(server, cr, VOL_TRACK_X, VOL_RING_CY, track_w, r_frac);
+
+		draw_wp_vol_header(cr, media30, VOLUME_MAX, "Media + Apps", VOL_PAD, VOL_MEDIA_HDR_Y);
+		cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+		draw_wp_music_note(cr, 28.0, VOL_MEDIA_CY, 23.0, media30 == 0);
+		draw_wp_slider(server, cr, VOL_TRACK_X, VOL_MEDIA_CY, track_w, m_frac);
+
+		draw_wp_footer(server, cr, w, ring10, 1.0);
+	} else {
+		/* ---- State A & State B: Collapsed Bar ---- */
+		if (server->volume_is_media || server->media) {
+			draw_wp_vol_header(cr, media30, VOLUME_MAX, "Media + Apps", VOL_PAD, 8.0);
+		} else {
+			draw_wp_vol_header(cr, ring10, VOLUME_RING_MAX, "Ringer + Notifications", VOL_PAD, 8.0);
+		}
+		draw_wp_chevron(cr, w - 28.0, 27.0, false);
+
+		if (server->media) {
+			draw_wp_media_controls(server, cr, w);
+		}
+	}
+	zt_buffer_show(server, &server->volume_layer, buffer, cr, w, base_h);
+
+	/* Keep PR #40 BT row/drawer cached independently (0 ms when unchanged) */
+	if (server->volume_bt_has_row) {
+		volume_bake_bt_row(server, out, n_out, cur);
+		if (server->volume_bt_open && server->volume_ext > OUTPUT_H + 1.0) {
+			volume_bake_bt_body(server, out, n_out, cur, base_h, server->volume_ext - OUTPUT_H);
+		} else if (!server->volume_bt_open && server->vol_bt_body.tex) {
+			wp81_layer_free(server, &server->vol_bt_body);
+			server->vol_bt_body_h = 0.0;
+			server->vol_bt_body_key = 0;
+		}
+	} else if (server->vol_bt_body.tex || server->vol_bt_row.tex) {
+		wp81_layer_free(server, &server->vol_bt_row);
+		wp81_layer_free(server, &server->vol_bt_body);
+		server->vol_bt_body_h = 0.0;
+		server->vol_bt_row_key = 0;
+		server->vol_bt_body_key = 0;
+	}
 }
 
 /* A Bluetooth device has connected: its name and its levels come down from
@@ -15849,11 +20710,14 @@ static void note_quiet(struct zt_server *server, const char *who, const char *ap
 	snprintf(server->notes[i].who, sizeof(server->notes[i].who), "%s", who);
 	snprintf(server->notes[i].text, sizeof(server->notes[i].text), "%s", text);
 	server->notes_dirty = true;
+	server->notifs_disk_dirty = true;
 	if (server->width == 0) {
+		wp81_notifs_save(server);
 		return;
 	}
 	shade_notes_changed(server);
 	lock_notes_changed(server);
+	tiles_sync_notifs(server);
 	damage(server);
 }
 
@@ -15906,6 +20770,7 @@ static void shade_notes_changed(struct zt_server *server) {
 static void note_add_from(struct zt_server *server, const char *who, const char *app, const char *title, const char *text) {
 	memmove(&server->notes[1], &server->notes[0], sizeof(server->notes[0]) * (MAX_NOTES - 1));
 	server->notes_dirty = true;
+	server->notifs_disk_dirty = true;
 	memset(&server->notes[0], 0, sizeof(server->notes[0]));
 	snprintf(server->notes[0].app, sizeof(server->notes[0].app), "%s", app);
 	snprintf(server->notes[0].title, sizeof(server->notes[0].title), "%s", title);
@@ -15918,6 +20783,7 @@ static void note_add_from(struct zt_server *server, const char *who, const char 
 	wlr_log(WLR_INFO, "notification from %s", app);	/* (never who or what: a log is kept) */
 	ui_sound(server, UIS_NOTIFY);
 	if (server->width == 0) {
+		wp81_notifs_save(server);
 		return;	/* no screen yet: it is in the list when there is one */
 	}
 	g_sys_toast[0] = 0;	/* (a notification takes the banner from the shell's word) */
@@ -15927,6 +20793,7 @@ static void note_add_from(struct zt_server *server, const char *who, const char 
 	shade_notes_changed(server);
 	lock_notes_changed(server);
 	hap(server, HAP_HEAVY, HG_SYSTEM);
+	tiles_sync_notifs(server);
 	damage(server);
 }
 
@@ -15941,11 +20808,14 @@ static void note_by_id(struct zt_server *server, uint32_t nid, bool quiet, const
 		snprintf(server->notes[i].title, sizeof(server->notes[i].title), "%s", title);
 		snprintf(server->notes[i].text, sizeof(server->notes[i].text), "%s", text);
 		server->notes_dirty = true;
+		server->notifs_disk_dirty = true;
 		if (server->width == 0) {
+			wp81_notifs_save(server);
 			return;
 		}
 		shade_notes_changed(server);
 		lock_notes_changed(server);
+		tiles_sync_notifs(server);
 		damage(server);
 		return;
 	}
@@ -16151,6 +21021,248 @@ static void dialog_show(struct zt_server *server, const char *title, const char 
 	damage(server);
 }
 
+
+/* ---- WP 8.1 Alarm Ringing Overlay ---- */
+static const int ALARM_SNOOZE_MINS[5] = { 5, 10, 20, 30, 60 };
+static const char *const ALARM_SNOOZE_LABELS[5] = {
+	"5 minutes", "10 minutes", "20 minutes", "30 minutes", "1 hour"
+};
+
+static int alarm_snooze_idx(int mins) {
+	for (int i = 0; i < 5; i++) if (ALARM_SNOOZE_MINS[i] == mins) return i;
+	return 1;
+}
+
+static void alarm_send_daemon(const char *cmd) {
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0) return;
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/ztalarmsd.sock", rt ? rt : "/run/user/1000");
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+		char line[128];
+		int n = snprintf(line, sizeof(line), "%s\n", cmd);
+		if (n > 0) (void)write(fd, line, (size_t)n);
+	}
+	close(fd);
+}
+
+static void alarm_layout(struct zt_server *server, double *out_h, double *out_box_y,
+		double *out_box_h, double *out_btn_y, double *out_btn_h) {
+	double h = (double)server->height;
+	double rest_h = round(h * 0.44);
+	if (rest_h < 340.0) rest_h = 340.0;
+	if (rest_h > 410.0) rest_h = 410.0;
+	double row_h = 46.0;
+	double box_y = 196.0;
+	double box_h = 42.0 + (5.0 * row_h - 42.0) * (double)server->alarm_picker_t;
+	double exp_h = box_y + 5.0 * row_h + 96.0;
+	if (exp_h > h - 40.0) exp_h = h - 40.0;
+	double panel_h = rest_h + (exp_h - rest_h) * (double)server->alarm_picker_t;
+	double btn_h = 44.0;
+	double btn_y = panel_h - 24.0 - btn_h;
+	if (out_h) *out_h = panel_h;
+	if (out_box_y) *out_box_y = box_y;
+	if (out_box_h) *out_box_h = box_h;
+	if (out_btn_y) *out_btn_y = btn_y;
+	if (out_btn_h) *out_btn_h = btn_h;
+}
+
+static void draw_alarm_overlay(struct zt_server *server) {
+	if (server->width <= 0 || server->height <= 0) return;
+	double w = (double)server->width;
+	double panel_h, box_y, box_h, btn_y, btn_h;
+	alarm_layout(server, &panel_h, &box_y, &box_h, &btn_y, &btn_h);
+	server->alarm_h = panel_h;
+
+	double buf_h = box_y + 5.0 * 46.0 + 96.0;
+	if (buf_h > (double)server->height - 40.0) buf_h = (double)server->height - 40.0;
+	if (buf_h < panel_h) buf_h = panel_h;
+
+	double pad = 18.0;
+	double cw = w - 2.0 * pad;
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, (int)w, (int)ceil(buf_h), &cr);
+
+	cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+	cairo_paint(cr);
+	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+	cairo_save(cr);
+	cairo_rectangle(cr, 0, 0, w, panel_h);
+	cairo_clip(cr);
+	cairo_set_source_rgb(cr, 0x1F / 255.0, 0x1F / 255.0, 0x1F / 255.0);
+	cairo_paint(cr);
+
+	/* White status bar at top */
+	status_row(server, cr, false, false, false, -1);
+
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	draw_text(cr, "Alarm", FONT_SEMIBOLD, 26, pad, 56, cw, 0, false);
+	draw_text(cr, server->alarm_time[0] ? server->alarm_time : "7:00 AM", FONT_REGULAR, 17, pad, 108, cw, 0, false);
+	draw_text(cr, server->alarm_name[0] ? server->alarm_name : "Alarm", FONT_REGULAR, 17, pad, 130, cw, 0, false);
+
+	cairo_set_source_rgb(cr, 0x99 / 255.0, 0x99 / 255.0, 0x99 / 255.0);
+	draw_text(cr, "Snooze for", FONT_REGULAR, 14, pad, 172, cw, 0, false);
+
+	/* Snooze box / inline white + accent ListPicker (1:1 with ztalarms.c) */
+	double ar = ((server->accent >> 16) & 0xff) / 255.0;
+	double ag = ((server->accent >> 8) & 0xff) / 255.0;
+	double ab = (server->accent & 0xff) / 255.0;
+	if (server->alarm_picker_t <= 0.001f) {
+		bool box_pressed = (server->alarm_press == 1);
+		cairo_save(cr);
+		if (box_pressed) {
+			double cx = pad + cw * 0.5;
+			double cy = box_y + box_h * 0.5;
+			double sgn = (0.5 - (double)server->alarm_press_rx) * 2.0;
+			cairo_matrix_t m;
+			cairo_matrix_init_translate(&m, cx, cy);
+			cairo_matrix_rotate(&m, -sgn * 0.018);
+			cairo_matrix_scale(&m, 0.990, 0.985);
+			cairo_matrix_translate(&m, -cx, -cy);
+			cairo_transform(cr, &m);
+		}
+		if (box_pressed) cairo_set_source_rgb(cr, ar, ag, ab);
+		else cairo_set_source_rgb(cr, 0x1F / 255.0, 0x1F / 255.0, 0x1F / 255.0);
+		cairo_rectangle(cr, pad, box_y, cw, box_h);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_set_line_width(cr, 2.5);
+		cairo_rectangle(cr, pad + 1.25, box_y + 1.25, cw - 2.5, box_h - 2.5);
+		cairo_stroke(cr);
+		draw_text(cr, ALARM_SNOOZE_LABELS[alarm_snooze_idx(server->alarm_snooze_min)],
+			FONT_REGULAR, 19, pad + 10.0, box_y + 9.0, cw - 20.0, 0, false);
+		cairo_restore(cr);
+	} else {
+		bool dark_flash = server->alarm_picker_closing_dark;
+		double exp_h = 5.0 * 46.0;
+		int sel = alarm_snooze_idx(server->alarm_snooze_min);
+		double max_off = exp_h - box_h;
+		double frac = (double)sel / 4.0;
+		double view_off = (max_off > 0.0) ? (max_off * frac) : 0.0;
+		if (dark_flash) cairo_set_source_rgb(cr, 0, 0, 0);
+		else cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_rectangle(cr, pad, box_y, cw, box_h);
+		cairo_fill(cr);
+		cairo_save(cr);
+		cairo_rectangle(cr, pad, box_y, cw, box_h);
+		cairo_clip(cr);
+		for (int i = 0; i < 5; i++) {
+			double iy = box_y + i * 46.0 - view_off;
+			if (dark_flash) cairo_set_source_rgb(cr, 1, 1, 1);
+			else if (i == sel) cairo_set_source_rgb(cr, ar, ag, ab);
+			else cairo_set_source_rgb(cr, 0, 0, 0);
+			draw_text(cr, ALARM_SNOOZE_LABELS[i], FONT_REGULAR, 19,
+				pad + 12.0, iy + 11.0, cw - 24.0, 0, false);
+		}
+		cairo_restore(cr);
+		if (dark_flash) cairo_set_source_rgb(cr, 1, 1, 1);
+		else cairo_set_source_rgb(cr, ar, ag, ab);
+		cairo_set_line_width(cr, 2.5);
+		cairo_rectangle(cr, pad + 1.25, box_y + 1.25, cw - 2.5, box_h - 2.5);
+		cairo_stroke(cr);
+	}
+
+	/* Side-by-side sharp white-bordered action buttons: snooze | dismiss */
+	double bgap = 14.0;
+	double bw = (cw - bgap) * 0.5;
+	for (int b = 0; b < 2; b++) {
+		double bx = pad + b * (bw + bgap);
+		bool held = (server->alarm_press == (b == 0 ? 2 : 3));
+		if (held) cairo_set_source_rgb(cr, ar, ag, ab);
+		else cairo_set_source_rgb(cr, 0x1F / 255.0, 0x1F / 255.0, 0x1F / 255.0);
+		cairo_rectangle(cr, bx, btn_y, bw, btn_h);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_set_line_width(cr, 2.5);
+		cairo_rectangle(cr, bx + 1.25, btn_y + 1.25, bw - 2.5, btn_h - 2.5);
+		cairo_stroke(cr);
+		draw_text(cr, b == 0 ? "snooze" : "dismiss", FONT_SEMIBOLD, 17, bx, btn_y, bw, btn_h, true);
+	}
+
+	cairo_restore(cr);
+	server->alarm_drawn_t = server->alarm_picker_t;
+	server->alarm_drawn_dark = server->alarm_picker_closing_dark;
+	server->alarm_drawn_press = server->alarm_press;
+	zt_buffer_show(server, &server->alarm_layer, buffer, cr, (int)w, (int)ceil(buf_h));
+}
+
+static int alarm_hit_control(struct zt_server *server, double px, double py) {
+	double panel_h, box_y, box_h, btn_y, btn_h;
+	alarm_layout(server, &panel_h, &box_y, &box_h, &btn_y, &btn_h);
+	double pad = 18.0, cw = (double)server->width - 2.0 * pad;
+	double local_y = py - (double)server->alarm_y;
+	if (!server->alarm_picker_open && px >= pad && px <= pad + cw && local_y >= box_y && local_y <= box_y + box_h)
+		return 1;
+	double bgap = 14.0, bw = (cw - bgap) * 0.5;
+	if (local_y >= btn_y && local_y <= btn_y + btn_h) {
+		if (px >= pad && px <= pad + bw) return 2;
+		if (px >= pad + bw + bgap && px <= pad + cw) return 3;
+	}
+	return 0;
+}
+
+static void alarm_hide(struct zt_server *server);
+static void alarm_exec_action(struct zt_server *server, int act) {
+	server->alarm_pending_act = 0;
+	server->alarm_press = 0;
+	if (act == 1) {
+		server->alarm_picker_open = true;
+		server->alarm_picker_closing_dark = false;
+		animate(server, &server->alarm_picker_t, 1.0f, 200, 0, false);
+		draw_alarm_overlay(server);
+		damage(server);
+	} else if (act == 2) {
+		char cmd[64];
+		snprintf(cmd, sizeof(cmd), "snooze %u %d", server->alarm_id, server->alarm_snooze_min);
+		alarm_send_daemon(cmd);
+		alarm_hide(server);
+	} else if (act == 3) {
+		char cmd[64];
+		snprintf(cmd, sizeof(cmd), "dismiss %u", server->alarm_id);
+		alarm_send_daemon(cmd);
+		alarm_hide(server);
+	}
+}
+
+static void alarm_show(struct zt_server *server, uint32_t id, const char *time_s,
+		const char *name_s, int snooze_min) {
+	server->alarm_id = id;
+	snprintf(server->alarm_time, sizeof(server->alarm_time), "%s", time_s ? time_s : "Alarm");
+	snprintf(server->alarm_name, sizeof(server->alarm_name), "%s", name_s ? name_s : "Alarm");
+	server->alarm_snooze_min = ALARM_SNOOZE_MINS[alarm_snooze_idx(snooze_min)];
+	server->alarm_picker_open = false;
+	server->alarm_picker_closing_dark = false;
+	server->alarm_picker_t = 0.0f;
+	server->alarm_press = 0;
+	server->alarm_pending_act = 0;
+	server->alarm_open = true;
+
+	/* Wake display immediately if off/asleep */
+	screen_set(server, true);
+	activity(server);
+
+	double h;
+	alarm_layout(server, &h, NULL, NULL, NULL, NULL);
+	server->alarm_h = h;
+	server->alarm_y = (float)-h;
+	draw_alarm_overlay(server);
+	animate(server, &server->alarm_y, 0.0f, 240, 0, false);
+	hap(server, HAP_TAP, HG_SYSTEM);
+	damage(server);
+}
+
+static void alarm_hide(struct zt_server *server) {
+	if (!server->alarm_open) return;
+	server->alarm_open = false;
+	server->alarm_picker_open = false;
+	server->alarm_picker_closing_dark = false;
+	server->alarm_press = 0;
+	server->alarm_pending_act = 0;
+	animate(server, &server->alarm_y, (float)-server->alarm_h - 8.0f, 180, 0, false);
+	damage(server);
+}
+
 #include "auth/prompt.c"
 
 /* Remove user SDK/Android apps locally, or ask the authenticated package
@@ -16198,11 +21310,349 @@ static void uninstall_item(struct zt_server *server, int index) {
 	note_add(server, "System", "Removal started", name);
 }
 
+static void volume_wpctl_send(struct zt_server *server, bool force) {
+	uint32_t now = now_ms();
+	if (!force && (int32_t)(now - server->volume_wpctl_ms) < 28) {
+		server->volume_wpctl_pending = true;
+		if (server->volume_wpctl_timer) wl_event_source_timer_update(server->volume_wpctl_timer, 28);
+		return;
+	}
+	server->volume_wpctl_pending = false;
+	server->volume_wpctl_ms = now;
+	char percent[16];
+	snprintf(percent, sizeof(percent), "%d%%", server->volume * 100 / VOLUME_MAX);
+	run_detached("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", percent);
+}
+
+static int volume_wpctl_fired(void *data) {
+	struct zt_server *server = data;
+	if (server->volume_wpctl_pending) {
+		volume_wpctl_send(server, true);
+	}
+	return 0;
+}
+
+static bool volume_should_target_media(struct zt_server *server) {
+	if (server->audio_known && server->audio_active) return true;
+	if (server->media_playing) return true;
+	if (server->shown && server->shown->xdg_toplevel && server->shown->xdg_toplevel->app_id) {
+		const char *id = server->shown->xdg_toplevel->app_id;
+		static const char *const media_apps[] = {
+			"ztspotify", "spotify", "ztzroovmusic", "music", "media",
+			"video", "player", "radio", "mpv", "vlc", "plasmatube",
+			"youtube", "retroarch", "ppsspp", "game", "waydroid.",
+		};
+		for (size_t i = 0; i < sizeof(media_apps) / sizeof(media_apps[0]); i++) {
+			if (strcasestr(id, media_apps[i])) return true;
+		}
+	}
+	return false;
+}
+
+static int mpris_probe_read(int fd, uint32_t mask, void *data) {
+	struct zt_server *server = data;
+	if (mask & WL_EVENT_READABLE) {
+		ssize_t n = read(fd, server->mpris_buf + server->mpris_len,
+			sizeof(server->mpris_buf) - 1 - server->mpris_len);
+		if (n > 0) {
+			server->mpris_len += (size_t)n;
+			server->mpris_buf[server->mpris_len] = 0;
+			return 0;
+		}
+	}
+	if (server->mpris_watch) {
+		wl_event_source_remove(server->mpris_watch);
+		server->mpris_watch = NULL;
+	}
+	close(fd);
+	server->mpris_fd = -1;
+	/* Parse: can_prev|can_play|can_next|is_stream */
+	server->mpris_buf[strcspn(server->mpris_buf, "\r\n")] = 0;
+	int cp = 1, cpl = 1, cn = 1, st = 0;
+	if (sscanf(server->mpris_buf, "%d|%d|%d|%d", &cp, &cpl, &cn, &st) >= 3) {
+		bool changed = (server->media_can_prev != (cp != 0)) ||
+			(server->media_can_play != (cpl != 0)) ||
+			(server->media_can_next != (cn != 0)) ||
+			(server->media_is_stream != (st != 0));
+		server->media_can_prev = (cp != 0);
+		server->media_can_play = (cpl != 0);
+		server->media_can_next = (cn != 0);
+		server->media_is_stream = (st != 0);
+		if (changed && volume_visible(server) && !server->volume_open) {
+			draw_volume(server);
+			damage(server);
+		}
+	}
+	return 0;
+}
+
+static void mpris_probe_start(struct zt_server *server) {
+	if (!server->media || !server->media_player[0]) {
+		server->media_can_prev = server->media_can_play = server->media_can_next = true;
+		server->media_is_stream = false;
+		return;
+	}
+	if (server->mpris_fd >= 0) return; /* probe already in flight */
+	/* Validate player name to avoid shell injection */
+	for (const char *s = server->media_player; *s; s++) {
+		char c = *s;
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+			return;
+		}
+	}
+	int pfd[2];
+	if (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) < 0) return;
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return;
+	}
+	if (pid == 0) {
+		close(pfd[0]);
+		dup2(pfd[1], STDOUT_FILENO);
+		close(pfd[1]);
+		int devnull = open("/dev/null", O_WRONLY);
+		if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+		static const char *script =
+			"p=\"$1\"; svc=\"org.mpris.MediaPlayer2.$p\"; "
+			"out=$(busctl --user get-property \"$svc\" /org/mpris/MediaPlayer2 "
+			"org.mpris.MediaPlayer2.Player CanGoPrevious CanGoNext CanPlay CanPause 2>/dev/null); "
+			"if [ -z \"$out\" ]; then echo '1|1|1|0'; exit 0; fi; "
+			"cp=$(echo \"$out\" | sed -n '1p' | grep -q true && echo 1 || echo 0); "
+			"cn=$(echo \"$out\" | sed -n '2p' | grep -q true && echo 1 || echo 0); "
+			"cpl=$(echo \"$out\" | sed -n '3,4p' | grep -q true && echo 1 || echo 0); "
+			"meta=$(playerctl -p \"$p\" metadata --format '{{mpris:length}}|{{xesam:url}}' 2>/dev/null); "
+			"len=${meta%%|*}; url=${meta#*|}; st=0; "
+			"case \"$url\" in http://*|https://*) st=1;; esac; "
+			"[ -n \"$len\" ] && [ \"$len\" = \"0\" ] && st=1; "
+			"echo \"$cp|$cpl|$cn|$st\"";
+		execlp("sh", "sh", "-c", script, "mpris-probe", server->media_player, (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[1]);
+	server->mpris_fd = pfd[0];
+	server->mpris_len = 0;
+	server->mpris_buf[0] = 0;
+	server->mpris_watch = wl_event_loop_add_fd(server->loop, pfd[0],
+		WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR, mpris_probe_read, server);
+}
+
 static int volume_hide(void *data) {
 	struct zt_server *server = data;
-	server->volume_open = false;	/* (what it was drawn as goes up as it is) */
-	animate(server, &server->volume_y, (float)-(VOLUME_H + MEDIA_H + OUTPUT_H + server->volume_ext), 180, 0, false);
+	if (server->volume_timer) wl_event_source_timer_update(server->volume_timer, 0);
+	anim_stop(server, &server->volume_trans_p);
+	server->volume_bt_open = false;
+	server->volume_btn_pressed = -1;
+	double h = server->volume_reveal_h > 1.0f ? server->volume_reveal_h : volume_target_h(server);
+	animate_quart_out(server, &server->volume_y, (float)-h, 170);
+	damage(server);
 	return 0;
+}
+
+static void volume_expand(struct zt_server *server) {
+	if (server->volume_open) return;
+	volume_load_vibe(server);
+	double from_base = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_base_h(server) : volume_collapsed_h(server);
+	double from_h = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_h(server) : (from_base + server->volume_ext);
+	server->volume_trans_was_media_hdr = server->volume_is_media || server->media;
+	server->volume_open = true;
+	server->volume_trans_settled = false;
+	server->volume_base_from_subs = true;
+	server->volume_base_trans_mode = VOL_TRANS_EXPAND;
+	server->volume_y = 0.0f;
+	server->volume_trans_from_base_h = (float)from_base;
+	server->volume_trans_to_base_h = (float)VOLUME_EXP_H;
+	server->volume_trans_from_h = (float)from_h;
+	server->volume_trans_to_h = (float)(VOLUME_EXP_H + server->volume_ext);
+	server->volume_trans_mode = VOL_TRANS_EXPAND;
+	server->volume_trans_p = 0.0f;
+	anim_stop(server, &server->volume_reveal_h);
+	server->volume_reveal_h = (float)from_h;
+	volume_trans_bake(server, VOL_TRANS_EXPAND);
+	/* WP 8.1 VM capture fit (~10% faster): Quartic Ease-Out over ~350ms */
+	animate_quart_out(server, &server->volume_trans_p, 1.0f, 350);
+	volume_linger(server, VOLUME_DISMISS_MS);
+	hap(server, HAP_TAP, HG_SYSTEM);
+	damage(server);
+}
+
+static void volume_collapse(struct zt_server *server) {
+	if (!server->volume_open) return;
+	double from_base = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_base_h(server) : VOLUME_EXP_H;
+	double from_h = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_h(server) : (from_base + server->volume_ext);
+	double to_base = volume_collapsed_h(server);
+	server->volume_trans_is_media_hdr = server->volume_is_media || server->media;
+	server->volume_open = false;
+	server->volume_dragging_ring = false;
+	server->volume_dragging_media = false;
+	server->volume_trans_settled = false;
+	server->volume_base_from_subs = true;
+	server->volume_base_trans_mode = VOL_TRANS_COLLAPSE;
+	server->volume_y = 0.0f;
+	server->volume_trans_from_base_h = (float)from_base;
+	server->volume_trans_to_base_h = (float)to_base;
+	server->volume_trans_from_h = (float)from_h;
+	server->volume_trans_to_h = (float)(to_base + server->volume_ext);
+	server->volume_trans_mode = VOL_TRANS_COLLAPSE;
+	server->volume_trans_p = 0.0f;
+	anim_stop(server, &server->volume_reveal_h);
+	server->volume_reveal_h = (float)from_h;
+	volume_trans_bake(server, VOL_TRANS_COLLAPSE);
+	/* WP 8.1 VM capture fit (~10% faster): Quartic Ease-Out over ~270ms */
+	animate_quart_out(server, &server->volume_trans_p, 1.0f, 270);
+	volume_linger(server, VOLUME_DISMISS_MS);
+	hap(server, HAP_TAP, HG_SYSTEM);
+	damage(server);
+}
+
+static void volume_bt_expand(struct zt_server *server) {
+	if (server->locked || !server->volume_bt_has_row || server->volume_bt_open) return;
+	double base = volume_base_h(server);
+	double from_base = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_base_h(server) : base;
+	double from_h = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_h(server) : (base + server->volume_ext);
+	if (server->volume_trans_mode == VOL_TRANS_EXPAND ||
+			server->volume_trans_mode == VOL_TRANS_COLLAPSE) {
+		server->volume_base_from_subs = true;
+		server->volume_base_trans_mode = server->volume_trans_mode;
+	}
+	outputs_refresh();
+	volume_outputs_changed(server);	/* snapshot current mtime/size to skip spurious net_tick redraw */
+	server->volume_bt_open = true;
+	server->volume_trans_settled = false;
+	server->volume_y = 0.0f;
+	server->volume_trans_from_base_h = (float)from_base;
+	server->volume_trans_to_base_h = (float)base;
+	server->volume_trans_from_h = (float)from_h;
+	server->volume_trans_to_h = (float)(base + server->volume_ext);
+	server->volume_trans_mode = VOL_TRANS_BT_EXPAND;
+	server->volume_trans_p = 0.0f;
+	anim_stop(server, &server->volume_reveal_h);
+	server->volume_reveal_h = (float)from_h;
+	volume_trans_bake(server, VOL_TRANS_BT_EXPAND);
+	animate_quart_out(server, &server->volume_trans_p, 1.0f, 340);
+	volume_linger(server, VOLUME_BT_DISMISS_MS);
+	hap(server, HAP_TAP, HG_SYSTEM);
+	damage(server);
+}
+
+static void volume_bt_collapse(struct zt_server *server) {
+	if (!server->volume_bt_open) return;
+	double base = volume_base_h(server);
+	double from_base = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_base_h(server) : base;
+	double from_h = (server->volume_trans_mode != VOL_TRANS_NONE) ?
+		volume_trans_cur_h(server) : (base + server->volume_ext);
+	if (server->volume_trans_mode == VOL_TRANS_EXPAND ||
+			server->volume_trans_mode == VOL_TRANS_COLLAPSE) {
+		server->volume_base_from_subs = true;
+		server->volume_base_trans_mode = server->volume_trans_mode;
+	}
+	if (!server->vol_bt_body.tex && server->volume_bt_has_row && server->volume_ext > OUTPUT_H + 1.0) {
+		struct output_entry out[MAX_OUTPUTS];
+		int cur = -1;
+		int n_out = outputs_read_cur(out, &cur);
+		volume_bt_lay_out(server, out, n_out, cur);
+		volume_bake_bt_body(server, out, n_out, cur, base, server->volume_ext - OUTPUT_H);
+	}
+	double to_h = base + (server->volume_bt_has_row ? OUTPUT_H : 0.0);
+	server->volume_bt_open = false;
+	server->volume_trans_settled = false;
+	server->volume_y = 0.0f;
+	server->volume_trans_from_base_h = (float)from_base;
+	server->volume_trans_to_base_h = (float)base;
+	server->volume_trans_from_h = (float)from_h;
+	server->volume_trans_to_h = (float)to_h;
+	server->volume_trans_mode = VOL_TRANS_BT_COLLAPSE;
+	server->volume_trans_p = 0.0f;
+	anim_stop(server, &server->volume_reveal_h);
+	server->volume_reveal_h = (float)from_h;
+	volume_trans_bake(server, VOL_TRANS_BT_COLLAPSE);
+	animate_quart_out(server, &server->volume_trans_p, 1.0f, 270);
+	volume_linger(server, VOLUME_DISMISS_MS);
+	hap(server, HAP_TAP, HG_SYSTEM);
+	damage(server);
+}
+
+static void volume_bt_toggle(struct zt_server *server) {
+	if (server->volume_bt_open) volume_bt_collapse(server);
+	else volume_bt_expand(server);
+}
+
+static void volume_bt_tap(struct zt_server *server, double x, double y) {
+	if (server->volume_noise_y >= 0 && y >= server->volume_noise_y + 8 && y < server->volume_noise_y + 62) {
+		for (int m = 0; m < 3; m++) {
+			if (x < server->volume_noise_x[m] || x >= server->volume_noise_x[m + 1]) continue;
+			hap(server, HAP_TAP, HG_SYSTEM);
+			snprintf(server->bt_mode, sizeof(server->bt_mode), "%s", BT_MODES[m]);
+			server->bt_mode_ms = now_ms() | 1;
+			run_detached("ztos-bt-state", "mode", BT_MODES[m], NULL);
+			draw_volume(server);
+			damage(server);
+			break;
+		}
+	} else if (server->volume_outs_y >= 0 && y >= server->volume_outs_y + 34) {
+		int k = (int)((y - server->volume_outs_y - 34) / OUTPUT_ROW_H);
+		if (k >= 0 && k < server->volume_n_outs) {
+			hap(server, HAP_TAP, HG_SYSTEM);
+			output_pick(server, server->volume_outs[k]);
+			draw_volume(server);
+			if (!animating(server, &server->volume_reveal_h)) {
+				server->volume_reveal_h = (float)volume_target_h(server);
+			}
+			damage(server);
+		}
+	}
+}
+
+static void volume_launch_media_app(struct zt_server *server) {
+	if (server->locked) {
+		volume_hide(server);
+		return;
+	}
+	char player[64];
+	snprintf(player, sizeof(player), "%s", server->media_player);
+	volume_hide(server);
+	if (player[0]) {
+		struct zt_toplevel *t;
+		wl_list_for_each(t, &server->toplevels, link) {
+			if (!t->mapped || !t->xdg_toplevel) continue;
+			const char *aid = t->xdg_toplevel->app_id;
+			const char *ttl = t->xdg_toplevel->title;
+			if ((aid && strcasestr(aid, player)) || (ttl && strcasestr(ttl, player))) {
+				show_toplevel(server, t);
+				return;
+			}
+		}
+		bool safe = true;
+		for (const char *s = player; *s; s++) {
+			char c = *s;
+			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+					(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+				safe = false;
+				break;
+			}
+		}
+		if (safe) {
+			char cmd[256];
+			snprintf(cmd, sizeof(cmd),
+				"busctl --user call 'org.mpris.MediaPlayer2.%s' /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2 Raise 2>/dev/null",
+				player);
+			run_detached("sh", "-c", cmd, NULL);
+		}
+		if (strcasestr(player, "spotify")) {
+			launch(server, "ztspotify");
+		} else if (strcasestr(player, "zroov")) {
+			launch(server, "ztzroovmusic");
+		}
+	}
 }
 
 /* Android rings for its calls at the ringer's level (and plays no sound of
@@ -16217,49 +21667,115 @@ static int volume_pip(void *data) {
     return 0;
 }
 
+static void volume_toggle_silent(struct zt_server *server) {
+	int r10 = ring_level_10(server);
+	if (r10 > 0) {
+		server->ring_prev_10 = r10;
+		ring_set_10(server, 0);
+		hap(server, HAP_TAP, HG_SYSTEM);
+		waydroid_ringer();
+	} else {
+		int restore = server->ring_prev_10 > 0 ? server->ring_prev_10 : 7;
+		ring_set_10(server, restore);
+		hap(server, HAP_TAP, HG_SYSTEM);
+		wl_event_source_timer_update(server->volume_pip_timer, 120);
+	}
+	draw_volume(server);
+	damage(server);
+}
+
+static void volume_toggle_media_mute(struct zt_server *server) {
+	if (server->volume > 0) {
+		server->media_prev = server->volume;
+		server->volume = 0;
+	} else {
+		server->volume = server->media_prev > 0 ? server->media_prev : 19;
+	}
+	config_keep("media_volume", (server->volume * 100 + VOLUME_MAX - 1) / VOLUME_MAX);
+	volume_wpctl_send(server, true);
+	hap(server, HAP_TAP, HG_SYSTEM);
+	draw_volume(server);
+	damage(server);
+}
+
 static void volume_step(struct zt_server *server, int by) {
-    /* the stream is chosen on the first press; repeats keep it */
-    if (!server->volume_repeat_by)
-        server->volume_is_media = server->audio_known ? server->audio_active : server->media_playing;
-    int *level = server->volume_is_media ? &server->volume : &server->ring_volume;
-    int previous = *level, to = previous + by;
-    *level = to < 0 ? 0 : to > VOLUME_MAX ? VOLUME_MAX : to;
-    config_keep(server->volume_is_media ? "media_volume" : "ring_volume",
-        (*level * 100 + VOLUME_MAX - 1) / VOLUME_MAX);
-    outputs_refresh();	/* a headset may have come or gone: for the next look */
-    bt_card_hide(server);
-    draw_volume(server);
-    animate(server, &server->volume_y, 0.0f, 140, 0, false);
-    volume_linger(server, server->media ? 4000 : 2000);
-    if (server->volume_is_media) {
-        char percent[16];
-        snprintf(percent, sizeof(percent), "%d%%", *level * 100 / VOLUME_MAX);
-        run_detached("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", percent);
-    }
-    hap(server, !server->volume_is_media && previous > 0 && *level == 0 ? HAP_TAP : HAP_TICK, HG_SYSTEM);
-    if (!server->volume_is_media && *level != previous) {
-        /* the ringer at its new level, as Windows Phone does: one pip after
-         * the keys stop, not one per step */
-        wl_event_source_timer_update(server->volume_pip_timer, 250);
-    }
+	/* Channel is chosen on first press; repeats keep it */
+	if (!server->volume_repeat_by) {
+		server->volume_is_media = volume_should_target_media(server);
+	}
+	volume_load_vibe(server);
+	bool changed = false;
+	bool hit_zero = false;
+	if (server->volume_is_media) {
+		int prev = server->volume;
+		int to = prev + by;
+		if (to < 0) to = 0;
+		if (to > VOLUME_MAX) to = VOLUME_MAX;
+		server->volume = to;
+		if (to > 0) server->media_prev = to;
+		changed = (to != prev);
+		hit_zero = (prev > 0 && to == 0);
+		config_keep("media_volume", (server->volume * 100 + VOLUME_MAX - 1) / VOLUME_MAX);
+		volume_wpctl_send(server, true);
+	} else {
+		int prev10 = ring_level_10(server);
+		int to10 = prev10 + by;
+		if (to10 < 0) to10 = 0;
+		if (to10 > VOLUME_RING_MAX) to10 = VOLUME_RING_MAX;
+		ring_set_10(server, to10);
+		changed = (to10 != prev10);
+		hit_zero = (prev10 > 0 && to10 == 0);
+	}
+	/* If display is off while audio is playing, adjust silently in background */
+	if (!server->screen_on) return;
+	bt_card_hide(server);
+	if (server->media && server->mpris_fd < 0) mpris_probe_start(server);
+	bool was_hidden = !volume_visible(server);
+	anim_stop(server, &server->volume_trans_p);
+	server->volume_trans_mode = VOL_TRANS_NONE;
+	server->volume_trans_settled = false;
+	server->volume_base_from_subs = false;
+	if (was_hidden) {
+		server->volume_open = false;
+		server->volume_bt_open = false;
+		if (server->bt_audio && server->bt_name[0]) outputs_refresh();
+	}
+	draw_volume(server);
+	double target_h = volume_target_h(server);
+	anim_stop(server, &server->volume_reveal_h);
+	server->volume_reveal_h = (float)target_h;
+	if (was_hidden) {
+		server->volume_y = (float)-target_h;
+		/* WP 8.1 VM capture fit (~10% faster): fast entrance + ~8.4% bounce settle (215ms) */
+		animate_wp_open(server, &server->volume_y, 0.0f, 215);
+	} else {
+		animate_quart_out(server, &server->volume_y, 0.0f, 160);
+	}
+	volume_linger(server, VOLUME_DISMISS_MS);
+	hap(server, !server->volume_is_media && hit_zero ? HAP_TAP : HAP_TICK, HG_SYSTEM);
+	if (!server->volume_is_media && changed) {
+		wl_event_source_timer_update(server->volume_pip_timer, 250);
+	}
+	damage(server);
 }
 
 /* A held volume key steps on, as on a phone: after 400 ms, every 90 ms. */
 static int volume_repeat(void *data) {
-    struct zt_server *server = data;
-    if (!server->volume_repeat_by || !server->screen_on) {
-        server->volume_repeat_by = 0;	/* the key-up may never come with the screen off */
-        return 0;
-    }
-    int *level = server->volume_is_media ? &server->volume : &server->ring_volume;
-    int before = *level;
-    volume_step(server, server->volume_repeat_by);
-    if (*level == before) {	/* at the end of the scale: no more ticks */
-        server->volume_repeat_by = 0;
-        return 0;
-    }
-    wl_event_source_timer_update(server->volume_repeat_timer, 90);
-    return 0;
+	struct zt_server *server = data;
+	if (!server->volume_repeat_by) return 0;
+	if (!server->screen_on && !server->media_playing && !(server->audio_known && server->audio_active)) {
+		server->volume_repeat_by = 0;
+		return 0;
+	}
+	int before = server->volume_is_media ? server->volume : ring_level_10(server);
+	volume_step(server, server->volume_repeat_by);
+	int after = server->volume_is_media ? server->volume : ring_level_10(server);
+	if (after == before) {
+		server->volume_repeat_by = 0;
+		return 0;
+	}
+	wl_event_source_timer_update(server->volume_repeat_timer, 90);
+	return 0;
 }
 
 /* What white becomes at a colour temperature, against 6500 K as (1, 1, 1):
@@ -16462,6 +21978,86 @@ static int poweroff_cancel_fired(void *data) {
 	return 0;
 }
 
+struct shot_job {
+	uint8_t *pixels;
+	int w, h;
+	char home[256];
+};
+
+static void *screenshot_worker(void *arg) {
+	struct shot_job *job = arg;
+	char dir[512], path[640];
+	if (job->home[0]) {
+		snprintf(dir, sizeof(dir), "%s/Pictures", job->home);
+		mkdir(dir, 0755);
+		snprintf(dir, sizeof(dir), "%s/Pictures/Screenshots", job->home);
+		mkdir(dir, 0755);
+	} else {
+		snprintf(dir, sizeof(dir), "/tmp");
+	}
+	time_t now = time(NULL);
+	struct tm tm;
+	localtime_r(&now, &tm);
+	snprintf(path, sizeof(path), "%s/Screenshot_%04d-%02d-%02d_%02d-%02d-%02d.png",
+		dir, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+		tm.tm_hour, tm.tm_min, tm.tm_sec);
+	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, job->w, job->h);
+	if (cairo_surface_status(surf) == CAIRO_STATUS_SUCCESS) {
+		uint8_t *dst = cairo_image_surface_get_data(surf);
+		int stride = cairo_image_surface_get_stride(surf);
+		for (int y = 0; y < job->h; y++) {
+			const uint8_t *src = job->pixels + (size_t)y * (size_t)job->w * 4;
+			uint32_t *row = (uint32_t *)(dst + (size_t)y * (size_t)stride);
+			for (int x = 0; x < job->w; x++) {
+				row[x] = ((uint32_t)src[x * 4 + 0] << 16) |
+					((uint32_t)src[x * 4 + 1] << 8) |
+					((uint32_t)src[x * 4 + 2]);
+			}
+		}
+		cairo_surface_mark_dirty(surf);
+		cairo_status_t st = cairo_surface_write_to_png(surf, path);
+		if (st == CAIRO_STATUS_SUCCESS) {
+			fprintf(stderr, "screenshot: saved %s (%dx%d)\n", path, job->w, job->h);
+		} else {
+			fprintf(stderr, "screenshot: write failed (%s): %s\n", path, cairo_status_to_string(st));
+		}
+	}
+	cairo_surface_destroy(surf);
+	free(job->pixels);
+	free(job);
+	return NULL;
+}
+
+static void screenshot_save_async(uint8_t *pixels, int w, int h) {
+	struct shot_job *job = calloc(1, sizeof(*job));
+	if (!job) {
+		free(pixels);
+		return;
+	}
+	job->pixels = pixels;
+	job->w = w;
+	job->h = h;
+	const char *home = getenv("HOME");
+	if (home) snprintf(job->home, sizeof(job->home), "%s", home);
+	pthread_t th;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&th, &attr, screenshot_worker, job) != 0) {
+		free(job->pixels);
+		free(job);
+	}
+	pthread_attr_destroy(&attr);
+}
+
+static void screenshot_trigger(struct zt_server *server) {
+	if (!server->screen_on || server->screenshot_pending) return;
+	server->screenshot_pending = true;
+	hap(server, HAP_CLICK, HG_SYSTEM);
+	wlr_log(WLR_INFO, "screenshot: requested");
+	damage(server);
+}
+
 static int poweroff_exec_fired(void *data) {
 	wlr_log(WLR_INFO, "poweroff: slid down, shutting down");
 	run_detached("sudo", "-n", "systemctl", "poweroff");
@@ -16502,7 +22098,7 @@ static void screen_set(struct zt_server *server, bool on) {
 		return;
 	}
 	if (!on && server->auth_active) auth_finish(server);
-	if (!on && server->volume_open) volume_hide(server);
+	if (!on && (server->volume_open || server->volume_bt_open)) volume_hide(server);
 	if (!on && server->poweroff_state == PO_OPEN) poweroff_dismiss(server);
 	bool demoloop = demoloop_active();
 	/* Freeze completes before the display-off transition can let zrn-sleepd
@@ -17194,6 +22790,13 @@ static void card_close(struct zt_server *server, struct zt_toplevel *gone) {
 		run_detached("ztos-android", "close", gid + 9, NULL);
 		gone->background_hidden = true;
 		if (server->shown == gone) show_toplevel(server, NULL);
+	} else if (gone->droidloom_window) {
+		/* Droidloom shares one droidloom-wayland process across all Android
+		 * windows: send xdg_toplevel::close only so that task closes while
+		 * the Droidloom runtime stays alive and dormant. */
+		gone->background_hidden = true;
+		if (server->shown == gone) show_toplevel(server, NULL);
+		wlr_xdg_toplevel_send_close(gone->xdg_toplevel);
 	} else {
 		/* ATL app or a native ztOS app: its own process. Close the
 		 * window and end it; hide it so recents drops it at once. */
@@ -17772,6 +23375,44 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		p->role = ROLE_NONE;
 		return;
 	}
+	if (server->alarm_open) {
+		if (server->alarm_pending_act != 0) {
+			p->role = ROLE_NONE;
+			return;
+		}
+		double panel_h, box_y, box_h, btn_y, btn_h;
+		alarm_layout(server, &panel_h, &box_y, &box_h, &btn_y, &btn_h);
+		double pad = 18.0, cw = (double)server->width - 2.0 * pad;
+		double local_y = py - (double)server->alarm_y;
+		if (server->alarm_picker_open) {
+			if (px >= pad && px <= pad + cw && local_y >= box_y && local_y < box_y + 5.0 * 46.0) {
+				int idx = (int)((local_y - box_y) / 46.0);
+				if (idx >= 0 && idx < 5) {
+					server->alarm_snooze_min = ALARM_SNOOZE_MINS[idx];
+					hap(server, HAP_TAP, HG_SYSTEM);
+				}
+			}
+			server->alarm_picker_open = false;
+			server->alarm_picker_closing_dark = true;
+			animate(server, &server->alarm_picker_t, 0.0f, 200, 0, false);
+			draw_alarm_overlay(server);
+			damage(server);
+			p->role = ROLE_NONE;
+			return;
+		}
+		int hit = alarm_hit_control(server, px, py);
+		if (hit > 0) {
+			server->alarm_press = hit;
+			server->alarm_press_rx = (float)fmax(0.0, fmin(1.0, (px - pad) / (cw > 1.0 ? cw : 1.0)));
+			server->alarm_press_ms = now_ms();
+			p->role = ROLE_ALARM;
+			draw_alarm_overlay(server);
+			damage(server);
+			return;
+		}
+		p->role = ROLE_NONE;
+		return;
+	}
 	if (server->rot_phase != ROT_IDLE) {
 		p->role = ROLE_NONE;	/* the screen is turning: nothing is where it looks */
 		return;
@@ -17869,47 +23510,76 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		p->role = ROLE_NONE;
 		return;
 	}
-	/* (turned, the banners span the apps' area only: the bars beside them
-	 * keep their own touches) */
+	/* WP 8.1 volume overlay: interactive from Start, apps, and Lock Screen.
+	 * Tapping outside dismisses immediately. */
 	bool in_area = server->orient == 0 || (x >= area_x(server) && x < area_x(server) + area_w(server));
-	if (server->volume_y > -10.0f && y < banner_h(server) && !server->locked && in_area) {
-		/* the volume banner: its three buttons work the player */
-		double oy = VOLUME_H + volume_media_h(server);
-		if (y >= VOLUME_H && y < oy) {
-			/* (the banner spans the apps' area: draw_volume) */
-			double bw = 46, bx = area_w(server) - 16 - 3 * bw, bxv = x - area_x(server);
-			int k = bxv < bx ? -1 : (int)((bxv - bx) / bw);
-			if (k >= 0 && k <= 2) {
-				static const char *const what[] = { "previous", "play-pause", "next" };
-				hap(server, HAP_TAP, HG_SYSTEM);
-				run_detached("playerctl", what[k], NULL, NULL);
-				if (k == 1) {
-					server->media_playing = !server->media_playing;	/* until it says so itself */
+	if (volume_visible(server)) {
+		double cur_h = volume_cur_vis_h(server);
+		if (in_area && y < cur_h) {
+			double lx = x - area_x(server);
+			double w = area_w(server);
+			double track_w = w - VOL_TRACK_X - VOL_PAD;
+			p->role = ROLE_VOLUME;
+			p->index = -1;
+			server->volume_touch_mode = VOL_TOUCH_BAR;
+			if (server->volume_open) {
+				if (y >= 40.0 && y < 86.0 && lx >= VOL_TRACK_X - 8.0) {
+					float frac = (float)((lx - VOL_TRACK_X - VOL_THUMB_W * 0.5) / (track_w - VOL_THUMB_W));
+					if (frac < 0.0f) frac = 0.0f;
+					if (frac > 1.0f) frac = 1.0f;
+					server->volume_touch_mode = VOL_TOUCH_RING_SLIDER;
+					server->volume_dragging_ring = true;
+					server->volume_drag_ring_frac = frac;
+					int r10 = (int)roundf(frac * VOLUME_RING_MAX);
+					if (r10 != ring_level_10(server)) {
+						ring_set_10(server, r10);
+						hap(server, HAP_TICK, HG_SYSTEM);
+					}
+					draw_volume(server);
+					damage(server);
+				} else if (y >= 121.0 && y < 167.0 && lx >= VOL_TRACK_X - 8.0) {
+					float frac = (float)((lx - VOL_TRACK_X - VOL_THUMB_W * 0.5) / (track_w - VOL_THUMB_W));
+					if (frac < 0.0f) frac = 0.0f;
+					if (frac > 1.0f) frac = 1.0f;
+					server->volume_touch_mode = VOL_TOUCH_MEDIA_SLIDER;
+					server->volume_dragging_media = true;
+					server->volume_drag_media_frac = frac;
+					int m30 = (int)roundf(frac * VOLUME_MAX);
+					if (m30 != server->volume) {
+						server->volume = m30;
+						if (m30 > 0) server->media_prev = m30;
+						volume_wpctl_send(server, false);
+						hap(server, HAP_TICK, HG_SYSTEM);
+					}
 					draw_volume(server);
 					damage(server);
 				}
+			} else if (server->media && y >= 48.0 && y < 104.0) {
+				bool enabled[3] = {
+					server->media_can_prev,
+					server->media_can_play,
+					server->media_can_next,
+				};
+				for (int k = 0; k < 3; k++) {
+					double cx = VOL_PAD + VOL_BTN_R + k * VOL_BTN_STEP;
+					double dx = lx - cx, dy = y - VOL_BTN_CY;
+					if (dx * dx + dy * dy <= (VOL_BTN_R + 10.0) * (VOL_BTN_R + 10.0)) {
+						if (enabled[k]) {
+							server->volume_touch_mode = VOL_TOUCH_BTN;
+							server->volume_btn_pressed = k;
+							p->index = k;
+							draw_volume(server);
+							damage(server);
+						}
+						break;
+					}
+				}
 			}
+			volume_linger(server, VOLUME_DISMISS_MS);
+			return;
 		}
-		if (y >= oy && y < oy + OUTPUT_H) {
-			/* the output row: what is under it, or that put away */
-			hap(server, HAP_TAP, HG_SYSTEM);
-			server->volume_open = !server->volume_open;
-			outputs_refresh();
-			bt_state_read(server);
-			draw_volume(server);
-			if (server->volume_ext <= 0) server->volume_open = false;	/* nothing there */
-			damage(server);
-		} else if (y >= oy + OUTPUT_H) {
-			volume_open_tap(server, x - area_x(server), y);
-			draw_volume(server);
-			damage(server);
-		}
-		volume_linger(server, 4000);
-		p->role = ROLE_NONE;
-		return;
-	}
-	if (server->volume_open) {
-		volume_hide(server);	/* a finger elsewhere puts the opened banner away, and only that */
+		/* Outside tap dismisses immediately */
+		volume_hide(server);
 		p->role = ROLE_NONE;
 		return;
 	}
@@ -17940,7 +23610,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 			p->role = ROLE_CLIENT;
 			p->ox = sx; p->oy = sy;
 			p->fit = app_fit(server, server->shown);
-			wlr_seat_touch_notify_down(server->seat, surface, time, id, sx, sy);
+			wlr_seat_touch_notify_down(server->seat, surface, time, (int32_t)(p - server->touches), sx, sy);
 			wlr_seat_touch_notify_frame(server->seat);
 		} else p->role = ROLE_NONE;
 		return;
@@ -18037,7 +23707,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		damage(server);
 		return;
 	}
-	if (!server->shade_open && py <= STATUS_H + 12) {
+	if (!server->shade_open && py <= (fs_immersive(server) ? 12 : STATUS_H + 12)) {
 		/* pulling it down, from the status bar on the glass: bring its
 		 * contents up to date once, now */
 		p->role = ROLE_SHADE;
@@ -18089,7 +23759,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		return;
 	}
 
-	if (py >= server->height - NAV_H) {
+	if (!fs_immersive(server) && py >= server->height - NAV_H) {
 		if (desk_on(server)) {
 			/* Desktop Mode: the strip of apps, no buttons */
 			desk_strip_touch(server, -1, px);
@@ -18109,33 +23779,35 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		return;
 	}
 	if (server->osk_visible && y >= osk_top(server)) {
-        if (server->osk_cursor_touch) {
-            p->role = ROLE_NONE;
-            return;
-        }
-        double dot_y = osk_top(server) + osk_dot_y(server);
-        if (!server->auth_active && hypot(x - area_x(server) - osk_dot_x(server), y - dot_y) <= 14) {
-            /* Existing key contacts must not commit when trackpad mode starts. */
-            for (int i = 0; i < MAX_TOUCH; i++)
-                if (server->touches[i].used && server->touches[i].role == ROLE_KEY)
-                    server->touches[i].role = ROLE_NONE;
-            p->role = ROLE_CURSOR;
-            p->down_ms = now_ms();
-            server->osk_cursor_touch = p;
-            server->osk_pressed = -1;
-            draw_osk(server);
-            wl_event_source_timer_update(server->long_press_timer, LONG_PRESS_MS);
-            return;
-        }
+		double lx = x - area_x(server), ly = y - osk_top(server);
+		if (osk_suggest_down(server, lx, ly)) {
+			p->role = ROLE_SUGGEST;
+			draw_osk(server);
+			return;
+		}
 		p->role = ROLE_KEY;
 		p->index = key_at(server, x, y);
 		server->osk_pressed = p->index;
+		server->osk_alts_open = false;
+		server->osk_alts = NULL;
+		server->osk_alts_count = 0;
+		server->osk_space_switched = false;
+		server->osk_hold_index = p->index;
 		if (p->index >= 0) keyboard_sound(server, &server->keys[p->index]);
 		server->repeated = false;
 		server->repeat_index = -1;
 		if (p->index >= 0 && server->keys[p->index].keycode == KEY_BACKSPACE) {
 			server->repeat_index = p->index;
 			wl_event_source_timer_update(server->key_repeat_timer, KEY_REPEAT_DELAY_MS);
+			wl_event_source_timer_update(server->osk_hold_timer, 0);
+		} else if (p->index >= 0) {
+			struct osk_key *hk = &server->keys[p->index];
+			int n_alts = 0;
+			if (hk->keycode == KEY_SPACE || osk_alts_for(server, hk, &n_alts)) {
+				wl_event_source_timer_update(server->osk_hold_timer, OSK_HOLD_MS);
+			} else {
+				wl_event_source_timer_update(server->osk_hold_timer, 0);
+			}
 		}
 		draw_osk(server);
 		hap(server, HAP_KEY, HG_KEYS);
@@ -18285,7 +23957,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		p->oy = sy;
 		double fdx;
 		p->fit = app_draw_fit(server, server->shown, &fdx);	/* (as surface_at) */
-		wlr_seat_touch_notify_down(server->seat, surface, time, id, sx, sy);
+		wlr_seat_touch_notify_down(server->seat, surface, time, (int32_t)(p - server->touches), sx, sy);
 		wlr_seat_touch_notify_frame(server->seat);
 		server->client_tap_ms = now_ms();
 		server->client_tap_y = y + server->app_lift - area_y(server);
@@ -18333,16 +24005,85 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 	if (fabs(x - p->x0) > SLOP || fabs(y - p->y0) > SLOP) {
 		p->moved = true;
 	}
-	if (p->moved && p->role != ROLE_CLIENT) {
-		/* a finger moving something of the shell's (Start, the list, a
-		 * page): zrnperfd holds the clocks steady while it does, as for
-		 * any animation. Its own touch boost sees only the touchscreen,
-		 * not a touch from the ctl pipe; and a clock that steps mid-drag
-		 * stalls the SoC for a frame (see motion_lease) */
+	if (p->moved) {
+		/* Hold clocks steady through both shell and client touch drags/flings
+		 * so zrnperfd doesn't step frequencies mid-scroll. */
 		motion_lease(now_ms() + 300);
-		server->drag_until = now_ms() + 100;
+		if (p->role != ROLE_CLIENT) {
+			server->drag_until = now_ms() + 100;
+		}
 	}
 	switch (p->role) {
+	case ROLE_ALARM: {
+		if (!server->alarm_open || server->alarm_pending_act != 0) break;
+		int hit = alarm_hit_control(server, px, py);
+		if (hit != server->alarm_press) {
+			server->alarm_press = (hit == 0) ? 0 : hit;
+			draw_alarm_overlay(server);
+			damage(server);
+		}
+		return;
+	}
+	case ROLE_VOLUME: {
+		double lx = x - area_x(server);
+		double w = area_w(server);
+		double track_w = w - VOL_TRACK_X - VOL_PAD;
+		if (server->volume_touch_mode == VOL_TOUCH_RING_SLIDER) {
+			float frac = (float)((lx - VOL_TRACK_X - VOL_THUMB_W * 0.5) / (track_w - VOL_THUMB_W));
+			if (frac < 0.0f) frac = 0.0f;
+			if (frac > 1.0f) frac = 1.0f;
+			server->volume_drag_ring_frac = frac;
+			int r10 = (int)roundf(frac * VOLUME_RING_MAX);
+			if (r10 != ring_level_10(server)) {
+				ring_set_10(server, r10);
+				hap(server, HAP_TICK, HG_SYSTEM);
+			}
+			draw_volume(server);
+			damage(server);
+		} else if (server->volume_touch_mode == VOL_TOUCH_MEDIA_SLIDER) {
+			float frac = (float)((lx - VOL_TRACK_X - VOL_THUMB_W * 0.5) / (track_w - VOL_THUMB_W));
+			if (frac < 0.0f) frac = 0.0f;
+			if (frac > 1.0f) frac = 1.0f;
+			server->volume_drag_media_frac = frac;
+			int m30 = (int)roundf(frac * VOLUME_MAX);
+			if (m30 != server->volume) {
+				server->volume = m30;
+				if (m30 > 0) server->media_prev = m30;
+				volume_wpctl_send(server, false);
+				hap(server, HAP_TICK, HG_SYSTEM);
+			}
+			draw_volume(server);
+			damage(server);
+		} else if (server->volume_touch_mode == VOL_TOUCH_BTN && p->index >= 0) {
+			double cx = VOL_PAD + VOL_BTN_R + p->index * VOL_BTN_STEP;
+			double dx = lx - cx, dy = y - VOL_BTN_CY;
+			bool inside = dx * dx + dy * dy <= (VOL_BTN_R + 14.0) * (VOL_BTN_R + 14.0);
+			int want = inside ? p->index : -1;
+			if (want != server->volume_btn_pressed) {
+				server->volume_btn_pressed = want;
+				draw_volume(server);
+				damage(server);
+			}
+		} else if (server->volume_touch_mode == VOL_TOUCH_BAR) {
+			double dy = y - p->y0;
+			if (server->volume_bt_has_row && p->y0 >= server->volume_bt_row_y && p->y0 < server->volume_bt_row_y + OUTPUT_H + 16.0) {
+				if (!server->volume_bt_open && dy > 16.0 && !server->locked) {
+					server->volume_touch_mode = VOL_TOUCH_NONE;
+					volume_bt_expand(server);
+				} else if (server->volume_bt_open && dy < -16.0) {
+					server->volume_touch_mode = VOL_TOUCH_NONE;
+					volume_bt_collapse(server);
+				}
+			} else if (!server->volume_open && dy > 16.0) {
+				server->volume_touch_mode = VOL_TOUCH_NONE;
+				volume_expand(server);
+			} else if (server->volume_open && dy < -16.0) {
+				server->volume_touch_mode = VOL_TOUCH_NONE;
+				volume_collapse(server);
+			}
+		}
+		break;
+	}
 	case ROLE_POWEROFF: {
 		float dt = (float)(int32_t)(time - p->t_last);
 		if (dt > 0) {
@@ -18652,8 +24393,10 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 		break;
 	}
 	case ROLE_CLIENT:
-		/* Coordinates stay relative to the surface the finger went down on. */
-		wlr_seat_touch_notify_motion(server->seat, time, id,
+		/* Coordinates stay relative to the surface the finger went down on.
+		 * Use compact slot index 0..MAX_TOUCH-1 (<=31) for Wayland clients so
+		 * Chromium's BitSet32 VelocityTracker tracks fling momentum. */
+		wlr_seat_touch_notify_motion(server->seat, time, (int32_t)(p - server->touches),
 			p->ox + (x - p->x0) / p->fit, p->oy + (y - p->y0) / p->fit);
 		wlr_seat_touch_notify_frame(server->seat);
 		break;
@@ -18668,6 +24411,9 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 			damage(server);
 		}
 		break;
+    case ROLE_SUGGEST:
+        osk_suggest_motion(server, x - area_x(server));
+        break;
     case ROLE_CURSOR:
         if (!server->osk_trackpad && server->osk_cursor_touch == p && p->moved) {
             /* dragged off the dot at once: that starts the trackpad too,
@@ -18696,13 +24442,38 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
         }
         break;
 	case ROLE_KEY: {
+		if (server->osk_alts_open && server->osk_alts && server->osk_alts_count > 0 && server->osk_alts_cell_w > 0) {
+			int sel = (int)floor((x - server->osk_alts_x) / server->osk_alts_cell_w);
+			if (sel < 0) sel = 0;
+			if (sel >= server->osk_alts_count) sel = server->osk_alts_count - 1;
+			if (sel != server->osk_alts_sel) {
+				server->osk_alts_sel = sel;
+				hap(server, HAP_KEY, HG_KEYS);
+				draw_keypop(server);
+				damage(server);
+			}
+			break;
+		}
+		if (server->osk_space_switched) break;
 		/* sliding to another key before lifting picks that key instead */
 		int index = key_at(server, x, y);
 		if (index != p->index) {
 			p->index = index;
 			server->osk_pressed = index;
+			server->osk_hold_index = index;
+			wl_event_source_timer_update(server->key_repeat_timer, 0);
+			wl_event_source_timer_update(server->osk_hold_timer, 0);
+			server->repeat_index = -1;
 			if (index >= 0) {
-				keyboard_sound(server, &server->keys[index]);
+				struct osk_key *hk = &server->keys[index];
+				int n_alts = 0;
+				if (hk->keycode == KEY_BACKSPACE) {
+					server->repeat_index = index;
+					wl_event_source_timer_update(server->key_repeat_timer, KEY_REPEAT_DELAY_MS);
+				} else if (hk->keycode == KEY_SPACE || osk_alts_for(server, hk, &n_alts)) {
+					wl_event_source_timer_update(server->osk_hold_timer, OSK_HOLD_MS);
+				}
+				keyboard_sound(server, hk);
 				hap(server, HAP_KEY, HG_KEYS);
 			}
 			draw_osk(server);
@@ -18720,6 +24491,107 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 		return;
 	}
 	switch (p->role) {
+	case ROLE_ALARM: {
+		int act = server->alarm_press;
+		if (!server->alarm_open || cancelled || act == 0) {
+			server->alarm_press = 0;
+			if (server->alarm_open) { draw_alarm_overlay(server); damage(server); }
+			break;
+		}
+		int hit = alarm_hit_control(server, p->px, p->py);
+		if (hit != act) {
+			server->alarm_press = 0;
+			draw_alarm_overlay(server);
+			damage(server);
+			break;
+		}
+		hap(server, HAP_TAP, HG_SYSTEM);
+		uint32_t now = now_ms();
+		if (now - server->alarm_press_ms >= 80) {
+			alarm_exec_action(server, act);
+		} else {
+			server->alarm_pending_act = act;
+			server->alarm_action_ms = server->alarm_press_ms + 80;
+			motion_lease(server->alarm_action_ms + 80);
+			damage(server);
+		}
+		break;
+	}
+	case ROLE_VOLUME: {
+		int mode = server->volume_touch_mode;
+		int btn = p->index;
+		server->volume_touch_mode = VOL_TOUCH_NONE;
+		if (mode == VOL_TOUCH_RING_SLIDER) {
+			server->volume_dragging_ring = false;
+			wl_event_source_timer_update(server->volume_pip_timer, 120);
+			draw_volume(server);
+			damage(server);
+		} else if (mode == VOL_TOUCH_MEDIA_SLIDER) {
+			server->volume_dragging_media = false;
+			config_keep("media_volume", (server->volume * 100 + VOLUME_MAX - 1) / VOLUME_MAX);
+			volume_wpctl_send(server, true);
+			draw_volume(server);
+			damage(server);
+		} else if (mode == VOL_TOUCH_BTN) {
+			int pressed = server->volume_btn_pressed;
+			server->volume_btn_pressed = -1;
+			if (!cancelled && pressed == btn && btn >= 0 && btn <= 2) {
+				static const char *const what[] = { "previous", "play-pause", "next" };
+				hap(server, HAP_TAP, HG_SYSTEM);
+				run_detached("playerctl", what[btn], NULL, NULL);
+				if (btn == 1) {
+					server->media_playing = !server->media_playing;
+				}
+				mpris_probe_start(server);
+			}
+			draw_volume(server);
+			damage(server);
+		} else if (mode == VOL_TOUCH_BAR && !cancelled && !p->moved) {
+			double lx = p->x - area_x(server);
+			double ly = p->y;
+			double w = area_w(server);
+			if (server->volume_bt_has_row && ly >= server->volume_bt_row_y) {
+				if (ly < server->volume_bt_row_y + OUTPUT_H) {
+					if (!server->locked) volume_bt_toggle(server);
+				} else if (server->volume_bt_open) {
+					volume_bt_tap(server, lx, ly);
+				}
+			} else if (server->volume_open) {
+				if (ly >= 40.0 && ly < 86.0 && lx < VOL_TRACK_X - 2.0) {
+					/* Ringer mute/unmute icon */
+					volume_toggle_silent(server);
+				} else if (ly >= 121.0 && ly < 167.0 && lx < VOL_TRACK_X - 2.0) {
+					/* Media mute/unmute icon */
+					volume_toggle_media_mute(server);
+				} else if (ly >= VOL_FOOTER_Y - 4.0 && ly < VOLUME_EXP_H) {
+					if (lx >= w - 58.0) {
+						volume_collapse(server);
+					} else if (lx < w * 0.46) {
+						volume_toggle_silent(server);
+					} else if (!server->locked) {
+						hap(server, HAP_TAP, HG_SYSTEM);
+						volume_hide(server);
+						launch(server, "ztsettings audio");
+					}
+				} else if (ly < 40.0 && lx >= w - 72.0) {
+					volume_collapse(server);
+				}
+			} else {
+				if (ly < VOLUME_H) {
+					/* Chevron or header tap expands to State C */
+					volume_expand(server);
+				} else if (server->media && ly >= 100.0 && ly < volume_collapsed_h(server)) {
+					/* Metadata block tap launches/focuses media app & dismisses */
+					hap(server, HAP_TAP, HG_SYSTEM);
+					volume_launch_media_app(server);
+				}
+			}
+		}
+		if (volume_visible(server)) {
+			volume_linger(server, VOLUME_DISMISS_MS);
+		}
+		break;
+	}
 	case ROLE_POWEROFF: {
 		if (server->poweroff_state != PO_OPEN) break;
 		float rest = PO_REST(server), h = (float)server->height;
@@ -19116,6 +24988,9 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 			hyper_tap(server, p->x0, p->y0);
 		}
 		break;
+    case ROLE_SUGGEST:
+        osk_suggest_up(server, p->x - area_x(server), cancelled);
+        break;
     case ROLE_CURSOR:
         if (server->osk_cursor_touch == p) {
             server->osk_cursor_touch = NULL;
@@ -19127,10 +25002,39 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
         break;
 	case ROLE_KEY:
 		wl_event_source_timer_update(server->key_repeat_timer, 0);
+		wl_event_source_timer_update(server->osk_hold_timer, 0);
 		server->repeat_index = -1;
-		if (!cancelled && p->index >= 0 && !server->repeated) {
+		server->osk_hold_index = -1;
+		if (!cancelled && server->osk_alts_open && server->osk_alts &&
+				server->osk_alts_sel >= 0 && server->osk_alts_sel < server->osk_alts_count) {
+			char alt_buf[16];
+			snprintf(alt_buf, sizeof(alt_buf), "%s", server->osk_alts[server->osk_alts_sel]);
+			if (server->osk_lang == OSK_LANG_EN && osk_shift_active(server) && osk_is_ascii_lower(alt_buf)) {
+				alt_buf[0] -= 32;
+			}
+			if (!server->shown && server->searching) {
+				size_t slen = strlen(server->search);
+				if (slen + strlen(alt_buf) < sizeof(server->search)) strcat(server->search, alt_buf);
+				draw_search(server); list_relayout(server);
+			} else if (server->hyper) {
+				size_t hlen = strlen(server->hyper_q);
+				if (hlen + strlen(alt_buf) < sizeof(server->hyper_q)) strcat(server->hyper_q, alt_buf);
+				hyper_search(server); draw_hyper(server); damage(server);
+			} else {
+				osk_commit_utf8(server, alt_buf);
+				osk_prefix_push(server, alt_buf);
+				osk_suggest_update(server);
+			}
+			if (server->osk_shift && !server->osk_caps_lock) server->osk_base_dirty = true;
+			if (!server->osk_caps_lock) server->osk_shift = false;
+			server->osk_ctrl = server->osk_alt = false;
+		} else if (!cancelled && p->index >= 0 && !server->repeated && !server->osk_space_switched) {
 			osk_activate(server, p->index);
 		}
+		server->osk_alts_open = false;
+		server->osk_alts = NULL;
+		server->osk_alts_count = 0;
+		server->osk_space_switched = false;
 		server->repeated = false;
 		server->osk_pressed = -1;
 		if (server->osk_visible) {
@@ -19138,7 +25042,19 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 		}
 		break;
 	case ROLE_CLIENT:
-		wlr_seat_touch_notify_up(server->seat, time, id);
+		if (p->moved) motion_lease(now_ms() + 600);
+		if (cancelled && server->shown && server->shown->mapped) {
+			struct wlr_surface *surface = server->shown->xdg_toplevel->base->surface;
+			struct wlr_seat_client *client = wlr_seat_client_for_wl_client(server->seat,
+				wl_resource_get_client(surface->resource));
+			if (client) {
+				wlr_seat_touch_notify_cancel(server->seat, client);
+			} else {
+				wlr_seat_touch_notify_up(server->seat, time, (int32_t)(p - server->touches));
+			}
+		} else {
+			wlr_seat_touch_notify_up(server->seat, time, (int32_t)(p - server->touches));
+		}
 		wlr_seat_touch_notify_frame(server->seat);
 		break;
 	default:
@@ -20031,6 +25947,12 @@ static void ctl_command(struct zt_server *server, char *line) {
 		ti_up(server, 9000 + id, t, false);
 	} else if (!strcmp(line, "nav back")) {
 		nav_activate(server, NAV_BACK);	/* as the nav bar's back pressed */
+	} else if (!strcmp(line, "switcher open")) {
+		switcher_open(server);
+	} else if (!strcmp(line, "switcher close")) {
+		switcher_close(server);
+	} else if (sscanf(line, "switcher close-card %d", &id) == 1) {
+		if (id >= 0 && id < server->n_cards) card_close(server, server->cards[id]);
 	} else if (!strcmp(line, "touchmap open")) {
 		tm_open(server);
 	} else if (!strcmp(line, "touchmap close")) {
@@ -20200,13 +26122,14 @@ static void ctl_command(struct zt_server *server, char *line) {
 	} else if (strncmp(line, "flip ", 5) == 0 && !server->shown &&
 			!server->locked && server->screen_on) {
 		live_read(server);
-		for (int i = 0; i < server->n_tiles; i++) {
-			char key[128];
-			tile_key(&server->tiles[i], key, sizeof(key));
-			if (!strcmp(key, line + 5) && server->tiles[i].live && server->tiles[i].back_layer.tex) {
-				tile_flip_to(server, &server->tiles[i], server->tiles[i].flip < 90.0f);
-				break;
+		int fi = tile_for_key(server, line + 5);
+		if (fi >= 0 && tile_has_back(&server->tiles[fi])) {
+			if (!server->tiles[fi].back_layer.tex) {
+				draw_tile_back(server, fi);
 			}
+			bool to_back = server->tiles[fi].use_peek ?
+				(server->tiles[fi].peek < 0.5f) : (server->tiles[fi].flip < 90.0f);
+			tile_flip_to(server, &server->tiles[fi], to_back);
 		}
 	} else if (strcmp(line, "home") == 0) {
 		if (server->shown) show_toplevel(server, NULL);
@@ -20233,6 +26156,43 @@ static void ctl_command(struct zt_server *server, char *line) {
 		else
 			server->screen_timeout = server->demo_saved_timeout > 0 ? server->demo_saved_timeout : SCREEN_TIMEOUT_S;
 		activity(server);
+	} else if (strncmp(line, "osk_lang ", 9) == 0) {
+		int nl = (strcmp(line + 9, "ar") == 0) ? OSK_LANG_AR : OSK_LANG_EN;
+		server->osk_lang = nl;
+		server->osk_shift = false;
+		server->osk_caps_lock = false;
+		server->osk_symbols = false;
+		server->osk_emoji = false;
+		server->key_prefix[0] = 0;
+		server->prev_word[0] = 0;
+		osk_suggest_update(server);
+		osk_layout(server);
+		if (server->osk_visible) draw_osk(server);
+		damage(server);
+	} else if (strcmp(line, "osk_suggest_dump") == 0) {
+		wlr_log(WLR_INFO, "osk_suggest lang=%s prev='%s' active='%s' n=%d [%s|%s|%s|%s|%s|%s]",
+			server->osk_lang == OSK_LANG_AR ? "ar" : "en",
+			server->prev_word, server->key_prefix, server->osk_suggest_count,
+			server->osk_suggest_count > 0 ? server->osk_suggest[0] : "",
+			server->osk_suggest_count > 1 ? server->osk_suggest[1] : "",
+			server->osk_suggest_count > 2 ? server->osk_suggest[2] : "",
+			server->osk_suggest_count > 3 ? server->osk_suggest[3] : "",
+			server->osk_suggest_count > 4 ? server->osk_suggest[4] : "",
+			server->osk_suggest_count > 5 ? server->osk_suggest[5] : "");
+	} else if (strncmp(line, "osk_commit ", 11) == 0) {
+		bool ok = osk_commit_utf8(server, line + 11);
+		wlr_log(WLR_INFO, "osk_commit ok=%d len=%zu ti=%d", ok, strlen(line + 11),
+			osk_active_text_input(server) != NULL);
+	} else if (strncmp(line, "osk_del ", 8) == 0) {
+		int nc = 0, nb = 0, mode = 0;
+		if (sscanf(line + 8, "%d %d %d", &nc, &nb, &mode) >= 2) {
+			int saved = server->osk_delete_mode;
+			server->osk_delete_mode = mode;
+			osk_delete_chars(server, nc, nb);
+			wlr_log(WLR_INFO, "osk_del nc=%d nb=%d mode=%d ti=%d", nc, nb, mode,
+				osk_active_text_input(server) != NULL);
+			server->osk_delete_mode = saved;
+		}
 	} else if (strncmp(line, "osk ", 4) == 0) {
 		/* an app of ours has a box to type into, or is done with it */
 		if (server->shown) {
@@ -20290,6 +26250,15 @@ static void ctl_command(struct zt_server *server, char *line) {
 			draw_lock(server);
 			damage(server);
 		}
+	} else if (!strcmp(line, "droidloom refresh")) {
+		bool on = droidloom_refresh_state();
+		wlr_log(WLR_INFO, "droidloom state refreshed: %s", on ? "on" : "off");
+		for (int i = 0; i < server->n_tiles; i++) {
+			if (server->tiles[i].kind == TK_DROIDLOOM) {
+				draw_tile(server, i);
+			}
+		}
+		damage(server);
 	} else if (!strcmp(line, "background")) {
         bg_reload();
         perf_focus(server->shown);
@@ -20327,18 +26296,36 @@ static void ctl_command(struct zt_server *server, char *line) {
 		}
 		bool was = server->media, played = server->media_playing;
 		bool new_track = strcmp(server->media_title, f[1]) != 0;
+		bool new_player = strcmp(server->media_player, f[3]) != 0;
 		server->media = strcmp(f[0], "none") != 0 && f[0][0];
 		server->media_playing = strcmp(f[0], "Playing") == 0;
 		snprintf(server->media_title, sizeof(server->media_title), "%s", server->media ? f[1] : "");
 		snprintf(server->media_artist, sizeof(server->media_artist), "%s", server->media ? f[2] : "");
+		snprintf(server->media_player, sizeof(server->media_player), "%s", server->media ? f[3] : "");
+		if (server->media && (!was || new_track || new_player || played != server->media_playing)) {
+			mpris_probe_start(server);
+		} else if (!server->media) {
+			server->media_can_prev = server->media_can_play = server->media_can_next = true;
+			server->media_is_stream = false;
+		}
 		if (server->width > 0 && server->screen_on) {
 			if (server->media && server->media_playing && (!was || !played || new_track) && !bt_card_shown(server)) {
 				/* something started: the banner comes down to say what */
+				server->volume_open = false;
+				server->volume_bt_open = false;
+				anim_stop(server, &server->volume_trans_p);
+				server->volume_trans_mode = VOL_TRANS_NONE;
+				server->volume_trans_settled = false;
+				server->volume_base_from_subs = false;
 				draw_volume(server);
-				animate(server, &server->volume_y, 0.0f, 140, 0, false);
-				volume_linger(server, 4000);
-			} else if (server->volume_y > -10.0f) {
+				server->volume_reveal_h = (float)volume_target_h(server);
+				animate_cubic_out(server, &server->volume_y, 0.0f, 160);
+				volume_linger(server, VOLUME_DISMISS_MS);
+			} else if (volume_visible(server)) {
 				draw_volume(server);
+				if (!server->volume_open && !server->volume_bt_open) {
+					server->volume_reveal_h = (float)volume_target_h(server);
+				}
 				damage(server);
 			}
 		}
@@ -20359,6 +26346,7 @@ static void ctl_command(struct zt_server *server, char *line) {
 		server->note_scroll = 0;
 		server->note_v = 0;
 		lock_notes_changed(server);
+		tiles_sync_notifs(server);
 		if (server->shade_open || server->shade_h > 0.1f) {
 			draw_shade(server);
 		}
@@ -20490,7 +26478,10 @@ static void ctl_command(struct zt_server *server, char *line) {
 		/* what the nav bar's back does to an app in front (for testing
 		 * transitions without a finger on the glass) */
 		if (server->shown) {
-			vkbd_send(server, KEY_ESC, false);
+			const char *aid = server->shown->xdg_toplevel->app_id;
+			bool browser_back = aid && (strcasestr(aid, "helium") ||
+				strcasestr(aid, "chromium") || strcasestr(aid, "chrome"));
+			vkbd_send(server, (server->shown->droidloom_window || browser_back) ? KEY_BACK : KEY_ESC, false);
 		}
 	} else if (strcmp(line, "restart") == 0) {
 		/* a new display size: greetd starts the session again at it */
@@ -20517,6 +26508,35 @@ static void ctl_command(struct zt_server *server, char *line) {
 			"stop sensor hub in this boot", "stop_sensorhub");
 	} else if (strncmp(line, "dialog_close", 12) == 0) {
 		dialog_close(server);
+	} else if (strncmp(line, "alarm-ring ", 11) == 0) {
+		char *f[4] = { line + 11, "", "", "10" };
+		for (int k = 1; k < 4; k++) {
+			char *bar = strchr(f[k - 1], '|');
+			if (!bar) break;
+			*bar = 0;
+			f[k] = bar + 1;
+		}
+		alarm_show(server, (uint32_t)strtoul(f[0], NULL, 10), f[1], f[2], atoi(f[3]));
+	} else if (strcmp(line, "alarm-hide") == 0) {
+		alarm_hide(server);
+	} else if (strncmp(line, "alarm-picker ", 13) == 0) {
+		server->alarm_picker_open = (atoi(line + 13) != 0);
+		server->alarm_picker_closing_dark = !server->alarm_picker_open;
+		animate(server, &server->alarm_picker_t, server->alarm_picker_open ? 1.0f : 0.0f, 200, 0, false);
+		draw_alarm_overlay(server);
+		damage(server);
+	} else if (strncmp(line, "alarm-press ", 12) == 0) {
+		server->alarm_press = atoi(line + 12);
+		server->alarm_press_rx = 0.25f;
+		draw_alarm_overlay(server);
+		damage(server);
+	} else if (strncmp(line, "alarm-icon ", 11) == 0) {
+		bool want = (atoi(line + 11) != 0);
+		if (want != server->alarm_soon) {
+			server->alarm_soon = want;
+			if (server->width > 0 && server->lock_layer.tex) draw_lock_clock(server);
+			damage(server);
+		}
 	} else if (strncmp(line, "dialog ", 7) == 0) {
 		/* dialog TITLE|TEXT|BTN1:ACT1|BTN2:ACT2 */
 		char *f[4] = { line + 7, "", "", "" };
@@ -20625,6 +26645,14 @@ static void ctl_command(struct zt_server *server, char *line) {
 		poweroff_commit(server, true);
 	} else if (strcmp(line, "poweroff_bounce_now") == 0) {
 		poweroff_bounce_fired(server);
+	} else if (strcmp(line, "screenshot") == 0) {
+		screenshot_trigger(server);
+	} else if (sscanf(line, "status_margin %d", &id) == 1) {
+		server->status_margin = id < 0 ? 0 : id > 64 ? 64 : id;
+		draw_status(server);
+		lock_status_redraw(server);
+		draw_shade(server);
+		damage(server);
 	} else if (strncmp(line, "state", 5) == 0) {
 		int mapped = 0;
 		struct zt_toplevel *tl;
@@ -20858,6 +26886,16 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			server->prox_guard_until = 0;
 			server->power_down = true;
 			server->power_skip_lock = false;
+			if (server->volup_down && server->screen_on && server->poweroff_state == PO_OFF) {
+				server->power_skip_lock = true;
+				server->volup_combo = true;
+				if (server->power_shutdown_timer) wl_event_source_timer_update(server->power_shutdown_timer, 0);
+				if (server->power_hard_timer) wl_event_source_timer_update(server->power_hard_timer, 0);
+				server->volume_repeat_by = 0;
+				wl_event_source_timer_update(server->volume_repeat_timer, 0);
+				screenshot_trigger(server);
+				return;
+			}
 			if (!server->screen_on) {
 				server->power_skip_lock = true;
 				screen_set(server, true);
@@ -20899,6 +26937,20 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (!server->screen_on) {
+		/* Hardware volume keys still adjust Media + Apps while display is off and audio plays */
+		if ((event->keycode == KEY_VOLUMEUP || event->keycode == KEY_VOLUMEDOWN) &&
+				(server->media_playing || (server->audio_known && server->audio_active))) {
+			if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+				server->volume_repeat_by = 0;
+				server->volume_is_media = true;
+				volume_step(server, event->keycode == KEY_VOLUMEUP ? 1 : -1);
+				server->volume_repeat_by = event->keycode == KEY_VOLUMEUP ? 1 : -1;
+				wl_event_source_timer_update(server->volume_repeat_timer, 400);
+			} else {
+				server->volume_repeat_by = 0;
+				wl_event_source_timer_update(server->volume_repeat_timer, 0);
+			}
+		}
 		return;
 	}
 	activity(server);
@@ -20940,6 +26992,29 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (event->keycode == KEY_VOLUMEUP || event->keycode == KEY_VOLUMEDOWN) {
+		if (event->keycode == KEY_VOLUMEUP) {
+			if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+				server->volup_down = true;
+				if (server->power_down && server->poweroff_state == PO_OFF) {
+					server->power_skip_lock = true;
+					server->volup_combo = true;
+					if (server->power_shutdown_timer) wl_event_source_timer_update(server->power_shutdown_timer, 0);
+					if (server->power_hard_timer) wl_event_source_timer_update(server->power_hard_timer, 0);
+					server->volume_repeat_by = 0;
+					wl_event_source_timer_update(server->volume_repeat_timer, 0);
+					screenshot_trigger(server);
+					return;
+				}
+			} else {
+				server->volup_down = false;
+				if (server->volup_combo) {
+					server->volup_combo = false;
+					server->volume_repeat_by = 0;
+					wl_event_source_timer_update(server->volume_repeat_timer, 0);
+					return;
+				}
+			}
+		}
 		/* DemoLoop owns volume down; three presses stop it, touches never do. */
 		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 			if (demoloop_active()) {
@@ -21068,6 +27143,7 @@ struct app_draw {
 	float angle, alpha;
 	struct timespec when;
 	bool pre_on;		/* drawn through `pre` (a cover-flow card), not turned by `angle` */
+	bool card_mode;		/* drawn as a switcher card: skip presentation feedback */
 	float pre[16];
 };
 
@@ -21111,6 +27187,8 @@ static void draw_app_surface(struct wlr_surface *surface, int sx, int sy, void *
 	bool aa = server->quad_aa;
 	server->quad_aa = aa && sx == 0 && sy == 0;
 	quad(server, attribs.target, attribs.tex, m, draw->alpha, false, !attribs.has_alpha, u, v);
+	if (!draw->card_mode && server->output && server->output->wlr_output)
+		wlr_presentation_surface_textured_on_output(surface, server->output->wlr_output);
 	server->quad_aa = aa;
 	server->uv_off[0] = server->uv_off[1] = 0;
 }
@@ -21430,9 +27508,9 @@ static void boot_logo_draw(struct zt_server *server, uint32_t now) {
 	bool old = server->start_back; server->start_back = entering;
 	g_logo_in = entering;
 	for (int i = 0; i < 2; i++) {
-		float full_w = 73.65f * BOOT_LOGO_SCALE, full_h = 68.49f * BOOT_LOGO_SCALE;
-		float x = (float)server->width / 2.0f - full_w / 2.0f + (i ? 23.23f : 0.0f) * BOOT_LOGO_SCALE;
-		float y = (float)server->height / 2.0f - full_h / 2.0f + (i ? 0.0f : 10.87f) * BOOT_LOGO_SCALE;
+		float full_w = 87.314f * BOOT_LOGO_SCALE, full_h = 87.600f * BOOT_LOGO_SCALE;
+		float x = (float)server->width / 2.0f - full_w / 2.0f + (i ? 39.996f : 0.0f) * BOOT_LOGO_SCALE;
+		float y = (float)server->height / 2.0f - full_h / 2.0f + (i ? 0.0f : 7.542f) * BOOT_LOGO_SCALE;
 		struct zt_layer *l = &server->boot_logo_tiles[i];
 		float w = (float)l->w, h = (float)l->h;
 		float turn;
@@ -22656,13 +28734,14 @@ static bool rot_tex_ready(struct zt_server *server, struct wlr_output *output, i
 static struct {
 	atomic_int state;	/* 0 nothing, 1 decoding, 2 decoded (img) */
 	char path[256];
-	int pw, ph;
+	int pw, ph, max_pw;
 	cairo_surface_t *img;
 	int fd;			/* written by the thread when it is done */
 } wall_job = { .fd = -1 };
 
 static void *wall_job_run(void *data) {
-	wall_job.img = image_cover(wall_job.path, wall_job.pw, wall_job.ph);
+	wall_job.img = image_cover_adaptive(wall_job.path,
+		wall_job.pw, wall_job.ph, wall_job.max_pw, wall_job.ph, NULL, NULL);
 	atomic_store(&wall_job.state, 2);
 	uint64_t one = 1;
 	if (write(wall_job.fd, &one, sizeof(one)) < 0) {
@@ -22700,9 +28779,11 @@ static int rot_prep_done(int fd, uint32_t mask, void *data) {
 	}
 	cairo_surface_t *img = wall_job.img;
 	wall_job.img = NULL;
-	double w = server->height * WALL_TALL, h = server->width;
+	double w = server->height, h = server->width;
 	bool current = img && !strcmp(wall_job.path, server->start_wall_path) &&
-		wall_job.pw == (int)ceil(w * server->scale) && wall_job.ph == (int)ceil(h * server->scale);
+		wall_job.pw == (int)ceil(w * server->scale) &&
+		wall_job.max_pw == (int)ceil(w * WALL_TALL * server->scale) &&
+		wall_job.ph == (int)ceil(h * server->scale);
 	atomic_store(&wall_job.state, 0);
 	if (current && server->wall_land_w <= 0) {
 		wall_land_upload(server, img);	/* (frees img) */
@@ -22747,8 +28828,9 @@ static int rot_prep_fired(void *data) {
 				rot_prep_done, server);
 		}
 		snprintf(wall_job.path, sizeof(wall_job.path), "%s", server->start_wall_path);
-		double w = server->height * WALL_TALL, h = server->width;
+		double w = server->height, h = server->width;
 		wall_job.pw = (int)ceil(w * server->scale);
+		wall_job.max_pw = (int)ceil(w * WALL_TALL * server->scale);
 		wall_job.ph = (int)ceil(h * server->scale);
 		atomic_store(&wall_job.state, 1);
 		pthread_t thread;
@@ -22860,7 +28942,7 @@ static bool start_tiles_at_rest(struct zt_server *server) {
 				fabsf(t->press - 1.0f) > 0.01f) {
 			return false;
 		}
-		if (animating(server, &t->flip)) {
+		if (animating(server, &t->flip) || animating(server, &t->peek)) {
 			return false;
 		}
 	}
@@ -22941,11 +29023,18 @@ static int rot_target_urgent(struct zt_server *server, bool *urgent) {
 	} else if (server->rotation_enabled && !server->rotation_lock && server->orient_sensor >= 0) {
 		want = server->orient_sensor;
 	}
-	/* (on a turned panel, a tablet, the lock turns with the rest) */
-	if (want != 0 && (server->width <= 0 || !server->screen_on ||
+	bool blocked = (server->width <= 0 || !server->screen_on ||
 			(!g_panel_turn && (server->locked || server->lock_y > 1.0f - view_h(server))) || server->splash || !server->boot_logo_done ||
 			server->boot_logo_stage || server->sensorhub_fail_screen || retro_on(server) ||
-			server->call_over_lock || server->switcher || server->switch_t > 0.001f)) {
+			server->call_over_lock || server->switcher || server->switch_t > 0.001f);
+	if (server->shown && server->shown->mapped && server->shown->fullscreen && !blocked &&
+			app_turns(server->shown)) {
+		if (want == 0) {
+			want = (server->orient_sensor == 270) ? 270 : 90;
+		}
+	}
+	/* (on a turned panel, a tablet, the lock turns with the rest) */
+	if (want != 0 && blocked) {
 		want = 0;	/* (the portrait switcher only opens upright) */
 	}
 	if (!rot_front_turns(server)) {
@@ -23125,7 +29214,7 @@ static void rot_relayout(struct zt_server *server) {
 	if (server->dialog_open || server->dialog_y > 1.0f - (float)server->dialog_h) {
 		draw_dialog(server);
 	}
-	if (server->volume_y > 1.0f - (float)banner_h(server)) {
+	if (volume_visible(server)) {
 		draw_volume(server);
 	}
 	if (bt_card_shown(server)) {
@@ -24418,10 +30507,12 @@ static void render_frame(struct zt_server *server) {
 		if (server->sw_phase == SW_SHUFFLING &&
 				(!animating(server, &server->sw_shuf_t) || server->sw_shuf_t >= 0.94f)) {
 			int pick = server->sw_pick_card;
-			if (pick < 0 || pick > server->n_cards) {
-				pick = server->n_cards;	/* (never left shut but still drawn) */
+			if (pick >= 0 && pick <= server->n_cards) {
+				switcher_begin_zoom(server, pick);
+			} else {
+				server->sw_phase = SW_IDLE;
+				server->sw_closing = false;
 			}
-			switcher_begin_zoom(server, pick);
 			running = true;
 		}
 		if (server->drop_closing && !animating(server, &server->drop)) {
@@ -24469,6 +30560,50 @@ static void render_frame(struct zt_server *server) {
 		}
 		wlr_log(WLR_INFO, "output: the scanout buffer came back; drawing into another");
 		buffer = other;
+	}
+	if (server->alarm_pending_act != 0 && (int32_t)(now_ms() - server->alarm_action_ms) >= 0) {
+		alarm_exec_action(server, server->alarm_pending_act);
+	}
+	if (server->alarm_open || (server->alarm_layer.tex && server->alarm_y > -(float)server->alarm_h + 1.0f)) {
+		if (server->alarm_picker_t <= 0.001f && !server->alarm_picker_open) {
+			server->alarm_picker_closing_dark = false;
+		}
+		if (fabsf(server->alarm_picker_t - server->alarm_drawn_t) > 0.0005f ||
+				server->alarm_picker_closing_dark != server->alarm_drawn_dark ||
+				server->alarm_press != server->alarm_drawn_press) {
+			draw_alarm_overlay(server);
+		}
+	}
+	/* During active AND settled WP 8.1 volume transitions, render_frame()
+	 * composites pre-baked sub-layers purely on the GPU (0 CPU paint, 0 GL
+	 * uploads, zero hitch on completion). Transient textures are freed once
+	 * the overlay hides completely to stay friendly to 1 GB RAM devices. */
+	if (server->volume_trans_mode != VOL_TRANS_NONE && !server->volume_trans_settled) {
+		if (animating(server, &server->volume_trans_p)) {
+			server->volume_reveal_h = (float)volume_trans_cur_h(server);
+			server->volume_bt_row_y = server->volume_bt_has_row ? volume_trans_cur_base_h(server) : -1;
+		} else {
+			server->volume_trans_p = 1.0f;
+			server->volume_trans_settled = true;
+			server->volume_reveal_h = server->volume_trans_to_h;
+			server->volume_bt_row_y = server->volume_bt_has_row ? server->volume_trans_to_base_h : -1;
+			if (server->volume_trans_mode == VOL_TRANS_BT_COLLAPSE && server->vol_bt_body.tex) {
+				wp81_layer_free(server, &server->vol_bt_body);
+				server->vol_bt_body_h = 0.0;
+				server->vol_bt_body_key = 0;
+			}
+		}
+	}
+	if (!volume_visible(server) && !animating(server, &server->volume_y) &&
+			(server->volume_open || server->volume_bt_open ||
+			server->volume_trans_mode != VOL_TRANS_NONE ||
+			server->volume_layer.tex || server->vol_bt_body.tex ||
+			server->vol_sliders_body.tex || server->vol_media_ctrl.tex)) {
+		server->volume_open = false;
+		server->volume_bt_open = false;
+		server->volume_trans_mode = VOL_TRANS_NONE;
+		server->volume_reveal_h = (float)volume_collapsed_h(server);
+		volume_release_layers(server);
 	}
 	GLuint fbo = wlr_gles2_renderer_get_buffer_fbo(server->renderer, buffer);
 	if (!fbo || !gl_begin(server)) {
@@ -24518,14 +30653,14 @@ static void render_frame(struct zt_server *server) {
 			!server->sw_snap_attempted && !server->lf_on && !desk_on(server) &&
 			server->rot_phase == ROT_IDLE && server->shade_h <= 0.5f &&
 			!server->locked && !retro_on(server) && server->output->last_submitted &&
-			!(fbo != panel_fbo && server->rot_phase != ROT_IDLE)) {
+			!getenv("ZTMETRO_NO_SW_SNAP")) {
+		server->sw_snap_attempted = true;
 		GLuint prev = fbo != panel_fbo ? fbo :
 			wlr_gles2_renderer_get_buffer_fbo(server->renderer, server->output->last_submitted);
 		if (prev) {
 			glBindFramebuffer(GL_FRAMEBUFFER, prev);
 			sw_snap_capture(server, output);
 			glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-			server->sw_snap_attempted = true;
 		}
 	}
 	server->rot_snap_early = false;
@@ -24753,6 +30888,8 @@ static void render_frame(struct zt_server *server) {
 	if (plane) {
 		server->plane_refusals = 0;
 		draw.skip = server->plane_surface;
+		if (server->plane_surface)
+			wlr_presentation_surface_scanned_out_on_output(server->plane_surface, output);
 	} else if (server->plane_shown && server->plane_layer) {
 		plane_state = (struct wlr_output_layer_state){ .layer = server->plane_layer };	/* off */
 		wlr_output_state_set_layers(&state, &plane_state, 1);
@@ -24765,8 +30902,20 @@ static void render_frame(struct zt_server *server) {
 	if (bd_start) {
 		server->start_t = 0.0f;	/* (Start at rest, for the call's backdrop) */
 	}
+	bool sw_snap_used = server->switch_t > 0.001f && !switcher_covers &&
+		!server->shown && server->sw_snap_ok && !server->lf_on && !desk_on(server) &&
+		server->rot_phase == ROT_IDLE && server->shade_h <= 0.5f && !lock_shown &&
+		!retro_on(server) && !bd_start;
 	if (retro_on(server)) {
 		retro_draw(server, OUT_W(output), OUT_H(output), server->boot_logo_stage != 0, app_covers);
+	} else if (sw_snap_used) {
+		float m[16];
+		mat_identity(m);
+		mat_scale(m, server->width, server->height);
+		float saved_t[3] = { server->tint[0], server->tint[1], server->tint[2] };
+		server->tint[0] = server->tint[1] = server->tint[2] = 1.0f;
+		quad(server, GL_TEXTURE_2D, server->sw_snap_tex, m, 1.0f - server->switch_t, false, true, 1.0f, 1.0f);
+		memcpy(server->tint, saved_t, sizeof(saved_t));
 	} else if (server->start_t < 0.999f && !app_covers && !switcher_covers) {
 		this_frame_start_clean = !server->shown && !server->leaving && !server->locked &&
 			!lock_shown && !server->switcher && server->switch_t <= 0.001f && !server->lf_on &&
@@ -24775,7 +30924,7 @@ static void render_frame(struct zt_server *server) {
 			!bd_live && !server->osk_visible && server->menu_t <= 0.01f &&
 			server->toast_y <= 0.02f && server->dialog_y <= 1.0f - (float)server->dialog_h &&
 			server->poweroff_state == PO_OFF && !server->poweroff_bounce_start &&
-			!retro_on(server) && !app_covers && !switcher_covers &&
+			!retro_on(server) && !sw_snap_used && !app_covers && !switcher_covers &&
 			start_tiles_at_rest(server);
 		/* (Start and the list are laid out in the view frame) */
 		view_begin(server);
@@ -24875,7 +31024,42 @@ static void render_frame(struct zt_server *server) {
 			}
 			mat_rotate_x(m, t->tilt_x);			/* lean, about the tile's centre */
 			mat_rotate_y(m, t->tilt_y);
-			/* a live tile turning over: the face that is toward us */
+			mat_scale(m, t->press * grow, t->press * grow);
+			if (wp81_draw_tile_special(server, t, m, alpha * dim)) {
+				continue;
+			}
+			/* Vertical slide / peek push transition */
+			if (t->use_peek && t->peek > 0.005f && t->back_layer.tex) {
+				float p = t->peek < 0.0f ? 0.0f : t->peek > 1.0f ? 1.0f : t->peek;
+				float fm[16];
+				memcpy(fm, m, sizeof(fm));
+				mat_translate(fm, (float)(-t->w / 2), (float)(-t->h / 2));
+				mat_scale(fm, (float)t->w, (float)t->h);
+				wall_under(server, fm, t->x, t->y, t->w, t->h, alpha * dim);
+				if (p < 0.999f) {
+					float tm[16];
+					memcpy(tm, m, sizeof(tm));
+					mat_translate(tm, (float)(-t->w / 2), (float)(-t->h / 2));
+					mat_scale(tm, (float)t->w, (float)t->h * (1.0f - p));
+					float v_max = (float)t->layer.ph / t->layer.th;
+					server->uv_off[0] = 0;
+					server->uv_off[1] = p * v_max;
+					quad(server, GL_TEXTURE_2D, t->layer.tex, tm, alpha * dim, true, false,
+						(float)t->layer.pw / t->layer.tw, (1.0f - p) * v_max);
+					server->uv_off[1] = 0;
+				}
+				if (p > 0.001f) {
+					float bm[16];
+					memcpy(bm, m, sizeof(bm));
+					mat_translate(bm, (float)(-t->w / 2), (float)(-t->h / 2) + (float)t->h * (1.0f - p));
+					mat_scale(bm, (float)t->w, (float)t->h * p);
+					float v_max = (float)t->back_layer.ph / t->back_layer.th;
+					quad(server, GL_TEXTURE_2D, t->back_layer.tex, bm, alpha * dim, true, false,
+						(float)t->back_layer.pw / t->back_layer.tw, p * v_max);
+				}
+				continue;
+			}
+			/* a live tile turning over (3D X or Y axis perspective flip): the face toward us */
 			struct zt_layer *face = &t->layer;
 			if (t->flip > 0.01f) {
 				float a = t->flip;
@@ -24883,9 +31067,12 @@ static void render_frame(struct zt_server *server) {
 					a -= 180.0f;
 					face = &t->back_layer;
 				}
-				mat_rotate_x(m, a);
+				if (t->flip_axis_y) {
+					mat_rotate_y(m, a);
+				} else {
+					mat_rotate_x(m, a);
+				}
 			}
-			mat_scale(m, t->press * grow, t->press * grow);
 			mat_translate(m, (float)(-t->w / 2), (float)(-t->h / 2));
 			mat_scale(m, (float)t->w, (float)t->h);
 			/* (a tile wholly behind the cover-flow is cut away: it reaches no bar) */
@@ -25121,7 +31308,7 @@ static void render_frame(struct zt_server *server) {
 		server->frame_ident = lf_saved_ident;
 		server->alpha_mul = 1.0f;
 	}
-	if (diffuse > 0.0f && !frost_live) {
+	if (diffuse > 0.0f && !frost_live && !sw_snap_used) {
 		/* the bars' strips, while they hold Start and the list alone */
 		frost_prepare(server, output, fbo, &scan, frosted);
 	}
@@ -25171,7 +31358,8 @@ static void render_frame(struct zt_server *server) {
 			float eout = 1.0f - (1.0f - u) * (1.0f - u);
 			shuf_e = 0.55f * s3 + 0.45f * eout;
 		}
-		/* X stays hidden immediately on tap throughout shuffle + zoom; scales cleanly on open. */
+		/* X stays hidden immediately on tap throughout shuffle + zoom (matches f65, f358);
+		 * scales smoothly with the card while opening (b1_reopen f187..f210). */
 		float close_t_alpha = server->sw_closing ? 0.0f : (t < 0.05f ? t / 0.05f : 1.0f);
 		if (close_t_alpha > 1.0f) close_t_alpha = 1.0f;
 		int top_slot = (server->sw_closing && server->sw_pick_card >= 0 && server->sw_pick_card < total) ?
@@ -25265,7 +31453,7 @@ static void render_frame(struct zt_server *server) {
 					double gdx = 0.0;
 					double cfit = app_draw_fit(server, card, &gdx);
 					struct app_draw d = {
-						.server = server, .angle = 0,
+						.server = server, .angle = 0, .card_mode = true,
 						.x = cx + (float)gdx * csc, .y = card_y + bar_h, .scale = csc, .alpha = card_alpha,
 						.fit = cfit,
 					};
@@ -25277,7 +31465,7 @@ static void render_frame(struct zt_server *server) {
 				}
 				/* WP 8.1 close button inside top-right corner of the CENTERED closable app card only,
 				 * stays visible as the card drops off the bottom, and appears on the incoming focused
-				 * card as soon as the gap-close slide begins. */
+				 * card as soon as the gap-close slide begins after the hold beat. */
 				if (!is_start && server->card_close_btn.tex && close_t_alpha > 0.005f) {
 					bool holding_gap = animating(server, &server->sw_gap_t) && server->sw_gap_t < 0.001f;
 					float close_alpha = 0.0f;
@@ -25371,9 +31559,10 @@ static void render_frame(struct zt_server *server) {
 	if (server->poweroff_state == PO_OFF) {
 		boot_logo_draw(server, now);
 	}
+	bool hide_bars = fs_immersive(server) && server->shade_h < 0.5f && server->peek < 0.001f;
 	bool retro_home = (retro_home_shown(server) && !lock_shown) ||
 		(retro_on(server) && server->locked);	/* it has its own status column, as its lock has */
-	if (!retro_home) {
+	if (!retro_home && !hide_bars) {
 		/* WP 8.1 never animates or darkens the status bar during Recents: keep it
 		 * completely still and white on top while apps scale underneath over the accent backdrop. */
 		if (server->status_clear && server->switch_t <= 0.001f) {
@@ -25386,7 +31575,7 @@ static void render_frame(struct zt_server *server) {
 			status_bar_draw(server, bar_angle);	/* (its glyphs turned in place when turned) */
 		}
 	}
-	if (server->charging && server->plug_layer.tex && !retro_on(server)) {
+	if (server->charging && server->plug_layer.tex && !retro_on(server) && !hide_bars) {
 		float a = server->battery_full ? 1.0f : server->st_plug;
 		if (a > 0.5f) {
 			plug_draw(server, bar_angle);
@@ -25490,7 +31679,8 @@ static void render_frame(struct zt_server *server) {
 	}
 	desk_alttab_draw(server);	/* desk: Alt+Tab's cover-flow, over the whole screen but the strip */
 	/* the nav bar stays on top: the panel comes down behind it */
-	if (!server->sensorhub_fail_screen && !(retro_on(server) && server->locked)) {
+	if (!server->sensorhub_fail_screen && !(retro_on(server) && server->locked) &&
+			!(fs_immersive(server) && server->shade_h < 0.5f && server->peek < 0.001f)) {
 		if (server->nav_clear || (desk_on(server) && (g_at_open || g_at_t > 0.0005f))) {
 			/* (desk: the strip of apps stays over Alt+Tab, frosted, the
 			 * owner 2026-11-28; its frost what was under it before) */
@@ -25623,8 +31813,33 @@ static void render_frame(struct zt_server *server) {
 	if (bt_card_shown(server) && server->bt_card_layer.tex) {
 		layer_draw(server, &server->bt_card_layer, area_x(server), server->bt_card_y, 1.0f);
 	}
-	if (server->volume_y > 1.0f - (float)banner_h(server) && server->volume_layer.tex) {
-		layer_draw(server, &server->volume_layer, area_x(server), server->volume_y, 1.0f);
+	if (volume_visible(server) && server->volume_trans_mode != VOL_TRANS_NONE) {
+		draw_volume_gpu_trans(server);
+	} else if (volume_visible(server) && server->volume_layer.tex) {
+		float x = (float)area_x(server);
+		float top = server->volume_y;
+		float vis_h = server->volume_reveal_h > 1.0f ? server->volume_reveal_h : (float)volume_target_h(server);
+		float base_h = (float)server->volume_layer.h;
+		if (top > 0.0f) {
+			/* Keep #1F1F1F surface flush with y = 0 during the WP 8.1 open overshoot bounce */
+			float m[16];
+			mat_identity(m);
+			mat_translate(m, x, 0.0f);
+			mat_scale(m, server->volume_layer.w, top + 1.0f);
+			quad(server, GL_TEXTURE_2D, server->volume_layer.tex, m, 1.0f, true, true,
+				2.0f / server->volume_layer.tw, 2.0f / server->volume_layer.th);
+		}
+		layer_draw_crop_top(server, &server->volume_layer, x, top, vis_h < base_h ? vis_h : base_h, 1.0f, true);
+		if (server->volume_bt_has_row && vis_h > base_h + 0.5f) {
+			float c_end = top + vis_h;
+			float c_base = top + base_h;
+			layer_draw_clip_y(server, &server->vol_bt_row, x, c_base, top, c_end, 1.0f, true);
+			if (server->volume_bt_open && server->vol_bt_body.tex && server->vol_bt_body_h > 1.0 &&
+					vis_h > base_h + OUTPUT_H + 0.5f) {
+				float body_top = c_base + OUTPUT_H;
+				layer_draw_clip_y(server, &server->vol_bt_body, x, body_top, body_top, c_end, 1.0f, true);
+			}
+		}
 	}
 	if (server->toast_y > 0.02f && server->toast_layer.tex) {
 		layer_draw_swivel(server, &server->toast_layer, server->toast_y);
@@ -25684,6 +31899,28 @@ static void render_frame(struct zt_server *server) {
 	/* the colour temperature and the software brightness are not drawn here:
 	 * every quad is multiplied by them as it is drawn (frame_tint) */
 
+	if (server->alarm_open || (server->alarm_layer.tex && server->alarm_y > -(float)server->alarm_h + 1.0f)) {
+		if (server->alarm_pending_act != 0) {
+			damage(server);
+		}
+		glDisable(GL_SCISSOR_TEST);
+		glDisable(GL_DEPTH_TEST);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		server->alpha_mul = 1.0f;
+		server->quad_reveal = 1.0f;
+		server->quad_key[3] = 0.0f;
+		float t = server->alarm_h > 0.0 ? (server->alarm_y + (float)server->alarm_h) / (float)server->alarm_h : 0.0f;
+		if (t > 0.01f) {
+			float sm[16];
+			mat_identity(sm);
+			mat_scale(sm, server->width, server->height);
+			quad(server, GL_TEXTURE_2D, server->black_tex, sm, 0.58f * fminf(1.0f, t), false, false, 1.0f, 1.0f);
+		}
+		if (server->alarm_layer.tex) {
+			layer_draw(server, &server->alarm_layer, 0, roundf(server->alarm_y * server->scale) / server->scale, 1.0f);
+		}
+	}
 	if (server->record_until && (int32_t)(server->record_until - now) > 0) {
 		/* Read a smaller title region when debugging resume, and write each
 		 * image once. Per-pixel stdio used to stall the transition we measured. */
@@ -25714,6 +31951,32 @@ static void render_frame(struct zt_server *server) {
 				fclose(f);
 			}
 		}
+	}
+	if (server->screenshot_pending) {
+		server->screenshot_pending = false;
+		int sw = OUT_W(output), sh = OUT_H(output);
+		uint8_t *pix = malloc((size_t)sw * (size_t)sh * 4);
+		if (pix) {
+			glPixelStorei(GL_PACK_ALIGNMENT, 1);
+			glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+			screenshot_save_async(pix, sw, sh);
+		}
+		server->screenshot_flash = 0.72f;
+		animate(server, &server->screenshot_flash, 0.0f, 220, 0, false);
+		damage(server);
+	}
+	if (server->screenshot_flash > 0.005f) {
+		glDisable(GL_SCISSOR_TEST);
+		glDisable(GL_DEPTH_TEST);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		server->alpha_mul = 1.0f;
+		server->quad_reveal = 1.0f;
+		server->quad_key[3] = 0.0f;
+		float fm[16];
+		mat_identity(fm);
+		mat_scale(fm, server->width, server->height);
+		quad(server, GL_TEXTURE_2D, server->white_tex, fm, server->screenshot_flash, false, false, 1.0f, 1.0f);
 	}
 	if (fbo != panel_fbo) {
 		panel_blit(panel_fbo, output);
@@ -26187,6 +32450,15 @@ static int reload(int signal_number, void *data) {
 			if (server->tiles[i].back_layer.tex) {
 				glDeleteTextures(1, &server->tiles[i].back_layer.tex);
 			}
+			if (server->tiles[i].label_layer.tex) {
+				glDeleteTextures(1, &server->tiles[i].label_layer.tex);
+			}
+			if (server->tiles[i].media_layer.tex) {
+				glDeleteTextures(1, &server->tiles[i].media_layer.tex);
+			}
+			if (server->tiles[i].gallery_layer.tex) {
+				glDeleteTextures(1, &server->tiles[i].gallery_layer.tex);
+			}
 			for (int k = 0; k < 3; k++) {
 				if (server->tiles[i].sweep_layer[k].tex) {
 					glDeleteTextures(1, &server->tiles[i].sweep_layer[k].tex);
@@ -26223,11 +32495,24 @@ static int reload(int signal_number, void *data) {
 				memcpy(t->live_value, o->live_value, sizeof(t->live_value));
 				memcpy(t->live_badge, o->live_badge, sizeof(t->live_badge));
 				memcpy(t->live_image, o->live_image, sizeof(t->live_image));
+				memcpy(t->live_style, o->live_style, sizeof(t->live_style));
+				memcpy(t->live_anim, o->live_anim, sizeof(t->live_anim));
+				memcpy(t->live_sub, o->live_sub, sizeof(t->live_sub));
+				memcpy(t->live_icon, o->live_icon, sizeof(t->live_icon));
+				memcpy(t->live_time, o->live_time, sizeof(t->live_time));
+				memcpy(t->live_extra, o->live_extra, sizeof(t->live_extra));
+				memcpy(t->mr_track, o->mr_track, sizeof(t->mr_track));
+				memcpy(t->mr_artist, o->mr_artist, sizeof(t->mr_artist));
+				memcpy(t->mr_last_img, o->mr_last_img, sizeof(t->mr_last_img));
+				t->mr_last_size = o->mr_last_size;
+				t->mr_last_mtime_ns = o->mr_last_mtime_ns;
+				t->mr_playing = o->mr_playing;
+				t->mr_overlay = o->mr_overlay;
 				t->live_count = o->live_count;
 				t->live_progress = o->live_progress;
 				t->live_mtime = o->live_mtime;
 				t->sig_builtin = o->sig_builtin;
-				t->next_flip_ms = now_ms() + 2000 + (uint32_t)(rand() % 4000);
+				t->next_flip_ms = now_ms() + 1800 + (t->anim_seed % 4000);
 				break;
 			}
 		}
@@ -26454,11 +32739,23 @@ int main(int argc, char *argv[]) {
 	server.key_sound_fd = -1;
 	server.pc_fd = server.pc_status_fd = -1;
 	server.pc_pressed = -1;
-	server.volume = 24;
-	server.volume_y = -(VOLUME_H + MEDIA_H + OUTPUT_H);
+	server.volume = 19;
+	server.media_prev = 19;
+	server.ring_prev_10 = 7;
+	server.volume_vibe_silent = true;
+	server.volume_btn_pressed = -1;
+	server.mpris_fd = -1;
+	server.media_can_prev = true;
+	server.media_can_play = true;
+	server.media_can_next = true;
+	server.volume_y = -VOLUME_H;
+	server.volume_reveal_h = VOLUME_H;
 	server.toast_y = 0.0f;
 	server.dialog_h = 240;
 	server.dialog_y = -240.0f;
+	server.alarm_h = 400.0;
+	server.alarm_y = -420.0f;
+	server.alarm_snooze_min = 10;
 	server.drop_card = -1;
 	server.sw_pick_card = -1;
 	server.sw_gap_t = 1.0f;
@@ -26519,7 +32816,7 @@ int main(int argc, char *argv[]) {
 	 * own apps) into a texture, and into Panfrost's tiled layout that copy is
 	 * a CPU swizzle of the whole buffer, 130 ms for a terminal's first frames.
 	 * Linear it is a plain copy, and the GPU barely notices on our few quads. */
-	setenv("PAN_MESA_DEBUG", "noafbc,linear", true);
+	setenv("PAN_MESA_DEBUG", "noafbc,linear", false);
 
 	server.wl_display = wl_display_create();
 	server.loop = wl_display_get_event_loop(server.wl_display);
@@ -26529,7 +32826,9 @@ int main(int argc, char *argv[]) {
 		drmVersion *version = drm_fd >= 0 ? drmGetVersion(drm_fd) : NULL;
 		/* drivers known to wait on implicit fences before scanout; the S9's
 		 * DECON is not among them and keeps the glFinish */
-		server.implicit_sync = version && version->name && !strcmp(version->name, "msm") &&
+		server.implicit_sync = version && version->name &&
+			(!strcmp(version->name, "msm") || !strcmp(version->name, "mediatek") ||
+			 getenv("ZTMETRO_IMPLICIT_SYNC")) &&
 			!getenv("ZTMETRO_FINISH");	/* to measure the GPU's time per frame */
 		wlr_log(WLR_INFO, "display driver %s: frames %s", version && version->name ? version->name : "?",
 			server.implicit_sync ? "flushed (implicit sync)" : "finished before they are shown");
@@ -26591,6 +32890,8 @@ int main(int argc, char *argv[]) {
 	wlr_subcompositor_create(server.wl_display);
 	wlr_data_device_manager_create(server.wl_display);
 	wlr_viewporter_create(server.wl_display);
+	if (!wlr_presentation_create(server.wl_display, server.backend, 2))
+		wlr_log(WLR_ERROR, "failed to create wp_presentation");
 
 	server.output_layout = wlr_output_layout_create(server.wl_display);
 	/* (load_tiles: in server_new_output, after the first frame) */
@@ -26599,6 +32900,7 @@ int main(int argc, char *argv[]) {
 	wl_list_init(&server.toplevels);
 	wl_list_init(&server.decorations);
 	wl_list_init(&server.text_inputs);
+	wl_list_init(&server.kb_insets);
 	wl_list_init(&server.keyboards);
 
 	server.seat = wlr_seat_create(server.wl_display, "seat0");
@@ -26607,24 +32909,7 @@ int main(int argc, char *argv[]) {
 		(server.desk_avail ? WL_SEAT_CAPABILITY_POINTER : 0));	/* (the wheel: apps' wl_pointer) */
 	wlr_keyboard_init(&server.vkbd, &vkbd_impl, "ztmetro-osk");
 	set_default_keymap(&server.vkbd);
-    {
-        char map[8192];
-        size_t used = snprintf(map, sizeof(map),
-            "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; "
-            "xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; "
-            "xkb_symbols { include \"pc+us+inet(evdev)\" ");
-        for (int i = 0; i < 24; i++) {
-            const char *name = xkb_keymap_key_get_name(server.vkbd.keymap, KEY_F13 + i + 8);
-            if (name) used += snprintf(map + used, sizeof(map) - used,
-                "key <%s> { [ U%04X ] }; ", name, OSK_EMOJI_CODES[i]);
-        }
-        snprintf(map + used, sizeof(map) - used, "}; };");
-        struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        struct xkb_keymap *emoji_map = xkb_keymap_new_from_string(ctx, map,
-            XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-        if (emoji_map) { wlr_keyboard_set_keymap(&server.vkbd, emoji_map); xkb_keymap_unref(emoji_map); }
-        xkb_context_unref(ctx);
-    }
+	vkbd_rebuild_keymap(&server);
 	wlr_keyboard_set_repeat_info(&server.vkbd, 0, 0);
 	wlr_seat_set_keyboard(server.seat, &server.vkbd);
 
@@ -26632,6 +32917,27 @@ int main(int argc, char *argv[]) {
 	server.hwkey_timer = wl_event_loop_add_timer(server.loop, hwkey_held_fired, &server);
 	server.press_timer = wl_event_loop_add_timer(server.loop, press_fired, &server);
 	server.key_repeat_timer = wl_event_loop_add_timer(server.loop, key_repeat_fired, &server);
+	server.osk_hold_timer = wl_event_loop_add_timer(server.loop, osk_hold_fired, &server);
+	server.osk_hold_index = -1;
+	server.osk_suggest_pressed = -1;
+	{
+		const char *home = getenv("HOME");
+		char udict_path[512];
+		snprintf(udict_path, sizeof(udict_path), "%s/.local/share/ztmetro/kbd_user_dict.tsv",
+			home && home[0] ? home : "/home/zerone");
+		server.suggest_eng = osk_suggest_create(
+			"/usr/local/share/ztmetro/dict/en.zdict",
+			"/usr/local/share/ztmetro/dict/ar.zdict",
+			udict_path);
+		osk_suggest_load_emoji(server.suggest_eng,
+			"/usr/local/share/ztmetro/dict/emoji.zdict");
+		struct osk_suggest_stats sst;
+		osk_suggest_get_stats(server.suggest_eng, &sst);
+		wlr_log(WLR_INFO, "osk_suggest: EN=%u (%u bg) AR=%u (%u bg) EMOJI=%u (%zu KB) user=%u/%u",
+			sst.en_words, sst.en_bigrams, sst.ar_words, sst.ar_bigrams,
+			sst.emoji_count, sst.emoji_bytes / 1024,
+			sst.user_unigrams, sst.user_bigrams);
+	}
 	server.repeat_index = -1;
 	server.idle_timer = wl_event_loop_add_timer(server.loop, idle_fired, &server);
 	server.power_shutdown_timer = wl_event_loop_add_timer(server.loop, power_shutdown_fired, &server);
@@ -26645,9 +32951,15 @@ int main(int argc, char *argv[]) {
 	server.volume_timer = wl_event_loop_add_timer(server.loop, volume_hide, &server);
 	server.volume_repeat_timer = wl_event_loop_add_timer(server.loop, volume_repeat, &server);
 	server.volume_pip_timer = wl_event_loop_add_timer(server.loop, volume_pip, &server);
+	server.volume_wpctl_timer = wl_event_loop_add_timer(server.loop, volume_wpctl_fired, &server);
+	volume_load_vibe(&server);
 	server.peek_timer = wl_event_loop_add_timer(server.loop, peek_timed_out, &server);
 	server.live_fd = -1;
+	server.people_fd = -1;
+	server.spotify_art_pipe_rd = server.spotify_art_pipe_wr = -1;
+	spotify_art_start_pipe(&server);
 	live_watch_start(&server);
+	people_watch_start(&server);
 	server.net_timer = wl_event_loop_add_timer(server.loop, net_tick, &server);
 	wl_event_source_timer_update(server.net_timer, 3000);
 	server.st_plug = 1.0f;
@@ -26681,6 +32993,8 @@ int main(int argc, char *argv[]) {
 	server.text_input_mgr = wlr_text_input_manager_v3_create(server.wl_display);
 	server.new_text_input.notify = server_new_text_input;
 	wl_signal_add(&server.text_input_mgr->events.new_text_input, &server.new_text_input);
+	server.denial_insets_global = wl_global_create(server.wl_display,
+		&denial_insets_manager_v1_interface, 3, &server, denial_insets_bind);
 
 	server.new_input.notify = server_new_input;
 	wl_signal_add(&server.backend->events.new_input, &server.new_input);
@@ -26755,7 +33069,7 @@ int main(int argc, char *argv[]) {
 	/* ztnotifyd outlives the shell: one still running is told to send what it
 	 * knows again (the tile signals are in the old shell's memory) */
 	run_detached("sh", "-c", "if pgrep -x ztnotifyd >/dev/null; then pkill -USR1 -x ztnotifyd; else exec ztnotifyd; fi", NULL);
-	run_detached("sh", "-c", "pgrep -x ztos-bt-state >/dev/null || exec /usr/local/bin/ztos-bt-state", NULL);
+	run_detached("/usr/local/bin/ztos-bt-state", NULL, NULL, NULL);
 	/* BlueZ's bridge between a headset and the players: its buttons reach the
 	 * one that plays, and it is told whether anything does */
 	run_detached("systemctl", "--user", "start", "mpris-proxy.service");
@@ -26773,6 +33087,10 @@ int main(int argc, char *argv[]) {
 	}
 	wl_display_run(server.wl_display);
 
+	if (server.suggest_eng) {
+		osk_suggest_destroy(server.suggest_eng);
+		server.suggest_eng = NULL;
+	}
 	wl_display_destroy_clients(server.wl_display);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);

@@ -45,12 +45,12 @@ ZTMETRO_VERSION := $(shell tr -d ' \n' < VERSION 2>/dev/null)
 ZTMETRO_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
 VERSION_FLAGS = -DZTMETRO_VERSION='"$(ZTMETRO_VERSION)"' -DZTMETRO_COMMIT='"$(ZTMETRO_COMMIT)"'
 
-ztmetro: ztmetro.c auth/prompt.c $(wildcard desk/*.c desk/*.h) xdg-shell-protocol.h VERSION $(RETRO_DEPS) $(DM_WRAP)
+ztmetro: ztmetro.c osk_suggest.c osk_suggest.h auth/prompt.c $(wildcard desk/*.c desk/*.h) xdg-shell-protocol.h VERSION $(RETRO_DEPS) $(DM_WRAP)
 	$(CC) $(CFLAGS) $(WARN) -DWLR_USE_UNSTABLE -I. $(VERSION_FLAGS) $(shell pkg-config --cflags $(PKGS)) $(IAL_FLAGS) \
-		-o $@ ztmetro.c $(RETRO) $(DM_WRAP) $(DM_WRAP_LDFLAGS) $(shell pkg-config --libs $(PKGS)) $(IAL_LIBS) -lm -lpthread
+		-o $@ ztmetro.c osk_suggest.c $(RETRO) $(DM_WRAP) $(DM_WRAP_LDFLAGS) $(shell pkg-config --libs $(PKGS)) $(IAL_LIBS) -lm -lpthread
 
 # what a test that includes ztmetro.c links, as ztmetro itself does
-SHELL_TEST_LINK = $(RETRO) $(DM_WRAP) $(DM_WRAP_LDFLAGS) $(shell pkg-config --libs $(PKGS)) $(IAL_LIBS) -lm -lpthread
+SHELL_TEST_LINK = osk_suggest.c $(RETRO) $(DM_WRAP) $(DM_WRAP_LDFLAGS) $(shell pkg-config --libs $(PKGS)) $(IAL_LIBS) -lm -lpthread
 
 # the DotMatrix screens rendered offscreen to PNG files, to check them without a phone
 retro/dm-test: retro/dm-test.c $(RETRO_DEPS)
@@ -109,7 +109,7 @@ devices/ztdevices: devices/ztdevices.c $(CORE_DEPS)
 	$(APP_BUILD) -o $@ devices/ztdevices.c $(CORE) $(APP_LIBS)
 
 # File browser: the same ZrnMetroCore pages, tilt and turnstile transitions.
-files/ztfiles: files/ztfiles.c files/fileops.h files/portal.h $(CORE_DEPS)
+files/ztfiles: files/ztfiles.c $(CORE_DEPS)
 	$(APP_BUILD) $(shell pkg-config --cflags gio-2.0) -o $@ files/ztfiles.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gio-2.0)
 
 # OSIAL Management: ztOSIAL's interfaces, whether they answer, and the device's capabilities
@@ -257,9 +257,6 @@ install: check-arch
 	install -Dm755 files/ztfiles /usr/local/bin/ztfiles
 	install -Dm644 files/ztfiles.desktop /usr/local/share/applications/ztfiles.desktop
 	install -Dm644 files/ztfiles.svg /usr/local/share/icons/hicolor/scalable/apps/ztfiles.svg
-	install -Dm644 files/portal/ztos.portal /usr/share/xdg-desktop-portal/portals/ztos.portal
-	install -Dm644 files/portal/org.freedesktop.impl.portal.desktop.ztos.service /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.ztos.service
-	install -Dm644 files/portal/portals.conf /etc/xdg/xdg-desktop-portal/portals.conf
 	install -Dm755 sound/ztsound /usr/local/bin/ztsound
 	install -Dm644 sound/ztsound.desktop /usr/local/share/applications/ztsound.desktop
 	install -Dm644 sound/ztsound.svg /usr/local/share/icons/hicolor/scalable/apps/ztsound.svg

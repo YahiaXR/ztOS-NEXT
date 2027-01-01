@@ -6,7 +6,7 @@
  * Designed in the authentic Windows Phone 8.1 Metro aesthetic.
  * All settings pages feature 60 FPS turnstile/slide page transitions,
  * animated toggle switches, interactive sliders, and live hardware telemetry
- * for the Samsung Galaxy S9 (SM-G960N starlte, Exynos 9810, Mali-G72).
+ * for the Infinix Hot 11 (X662, MediaTek Helio G70, Mali-G52 2EEMC2).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -1204,13 +1204,19 @@ static double draw_main(cairo_t *cr) {
 		app.battery_saver ? "battery saver on" : "profiles, boost, sleep");
 	y = zmc_entry(cr, y, "power management", detail, ACT_OPEN_PAGE, PAGE_POWER);
 
-	snprintf(detail, sizeof(detail), "Exynos 9810 (8 cores), %s", app.cpu_gov);
+	snprintf(detail, sizeof(detail), "Helio G70 (8 cores), %s", app.cpu_gov);
 	y = zmc_entry(cr, y, "processor", detail, ACT_OPEN_PAGE, PAGE_CPU);
 
-	snprintf(detail, sizeof(detail), "3.5 GB RAM, swappiness %d", app.swappiness);
+	{
+		struct sysinfo si;
+		double ram_gb = 4.0;
+		if (sysinfo(&si) == 0 && si.totalram > 0)
+			ram_gb = (double)si.totalram * si.mem_unit / (1024.0 * 1024.0 * 1024.0);
+		snprintf(detail, sizeof(detail), "%.1f GB RAM (LPDDR4X), swappiness %d", ram_gb, app.swappiness);
+	}
 	y = zmc_entry(cr, y, "virtual memory", detail, ACT_OPEN_PAGE, PAGE_VM);
 
-	snprintf(detail, sizeof(detail), "Mali-G72 MP18 (%s), 60 FPS", app.gpu_gov);
+	snprintf(detail, sizeof(detail), "Mali-G52 2EEMC2 (%s), 60 Hz", app.gpu_gov);
 	y = zmc_entry(cr, y, "graphics", detail, ACT_OPEN_PAGE, PAGE_GPU);
 
 	y = zmc_entry(cr, y, "date + region", "date, time zone and regional formats", ACT_OPEN_PAGE, PAGE_DATE);
@@ -2202,27 +2208,29 @@ static int wifi_menu_items(const struct network *n, const char *items[3]) {
 	return count;
 }
 
-/* ---- Bluetooth (through ztos-bt-state, which is BlueZ's agent for as long as
- * the session runs; the controller is bluetooth/README.md's) ------------------ */
+/* ---- Bluetooth (through ztos-bt-state, BlueZ's persistent pairing agent) ---- */
 
-#define MAX_BT 24
+#define MAX_BT 64
 struct bt_device {
 	char mac[18], name[64], icon[32];
-	bool paired, connected;
+	bool paired, connected, audio;
+	int battery;
 };
 static struct {
 	bool on, loading;
 	struct bt_device dev[MAX_BT];
 	int n;
+	char alias[64];
 	char status[120];
 } bt;
 
-/* "yes|no", then "@devices" and one "MAC|name|paired|connected|icon" each; a
- * command before it may answer "error: why" first */
+/* "yes|no", optional "@alias ..."/"@status ...", "@devices", then
+ * "MAC|name|paired|connected|icon[|battery|audio]" rows. A command before
+ * the query may answer "error: why" or "ok" first. */
 #define BT_QUERY "ztos-bt-state list"
 #define BT_SEARCH "ztos-bt-state search >/dev/null"
 static FILE *bt_pipe;
-static char bt_buf[8192];
+static char bt_buf[16384];
 static size_t bt_len;
 static char bt_next[512];	/* asked for while another was running */
 static void bt_refresh(const char *first);
@@ -2248,10 +2256,16 @@ static void bt_parse(char *text) {
 		} else if (strcmp(line, "@devices") == 0) {
 			devices = true;
 		} else if (!devices) {
-			bt.on = strncmp(line, "yes", 3) == 0;
+			if (strncmp(line, "@alias ", 7) == 0) {
+				snprintf(bt.alias, sizeof(bt.alias), "%s", line + 7);
+			} else if (strncmp(line, "@status ", 8) == 0) {
+				snprintf(bt.status, sizeof(bt.status), "%s", line + 8);
+			} else if (strncmp(line, "yes", 3) == 0 || strncmp(line, "no", 2) == 0) {
+				bt.on = strncmp(line, "yes", 3) == 0;
+			}
 		} else if (bt.n < MAX_BT) {
-			char *f[5] = { line, "", "", "", "" };
-			for (int i = 1; i < 5; i++) {
+			char *f[7] = { line, "", "", "", "", "", "" };
+			for (int i = 1; i < 7; i++) {
 				char *bar = strchr(f[i - 1], '|');
 				if (!bar) break;
 				*bar = 0;
@@ -2260,20 +2274,13 @@ static void bt_parse(char *text) {
 			struct bt_device *d = &bt.dev[bt.n++];
 			snprintf(d->mac, sizeof(d->mac), "%s", f[0]);
 			snprintf(d->name, sizeof(d->name), "%s", f[1][0] ? f[1] : f[0]);
-			d->paired = strncmp(f[2], "yes", 3) == 0;
-			d->connected = strncmp(f[3], "yes", 3) == 0;
+			d->paired = (f[2][0] == '1' || strncmp(f[2], "yes", 3) == 0);
+			d->connected = (f[3][0] == '1' || strncmp(f[3], "yes", 3) == 0);
 			snprintf(d->icon, sizeof(d->icon), "%s", f[4]);
+			d->battery = f[5][0] ? atoi(f[5]) : -1;
+			d->audio = f[6][0] ? (f[6][0] == '1' || strncmp(f[6], "yes", 3) == 0)
+				: (strncmp(d->icon, "audio", 5) == 0);
 		}
-	}
-	/* connected first, then paired, then the rest */
-	for (int i = 1; i < bt.n; i++) {
-		struct bt_device d = bt.dev[i];
-		int rank = d.connected * 2 + d.paired, j = i;
-		while (j > 0 && bt.dev[j - 1].connected * 2 + bt.dev[j - 1].paired < rank) {
-			bt.dev[j] = bt.dev[j - 1];
-			j--;
-		}
-		bt.dev[j] = d;
 	}
 }
 
@@ -2387,7 +2394,7 @@ static double draw_bt_parts(cairo_t *cr, double y, const struct bt_more *m) {
 	const struct { const char *name; int level; bool charging; } sides[3] = {
 		{ "left", m->left, strchr(m->charging, 'l') != NULL },
 		{ "right", m->right, strchr(m->charging, 'r') != NULL },
-		{ "case", m->box, false },
+		{ "case", m->box, strchr(m->charging, 'c') != NULL },
 	};
 	bool two = m->left >= 0 || m->right >= 0;
 	double gap = 20, w = (fmin(zmc.width - 2 * MARGIN, 420) - 2 * gap) / 3;
@@ -2422,8 +2429,7 @@ static char bt_page[18];	/* the address of the one whose page is open */
 
 /* As Windows Phone 8.1 has it: "Status" with its switch, the line that says
  * the phone can be found, then the devices in one flat list, the name large
- * and its state under it. The page looks for devices by itself while it is
- * open. Tap: pair, connect or disconnect; tap and hold: a menu. */
+ * and its state under it. Paired devices open a page; tap and hold: a menu. */
 static double draw_bluetooth(cairo_t *cr) {
 	double y = zmc_header(cr, "bluetooth");
 	y = zmc_switch(cr, y, "Status", bt.on, ACT_BT_POWER);
@@ -2433,9 +2439,15 @@ static double draw_bluetooth(cairo_t *cr) {
 	}
 	bool in_use = false;
 	for (int i = 0; i < bt.n; i++) in_use |= bt.dev[i].connected;
-	y += zmc_text(cr, in_use ? "Now discoverable as \"ztOS Bluetooth Device\"." :
-		"Now discoverable as \"ztOS Bluetooth Device\". Your phone is searching for "
-		"Bluetooth devices.", FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 18;
+	char intro[160];
+	const char *alias = bt.alias[0] ? bt.alias : "Infinix Hot 11";
+	if (in_use) {
+		snprintf(intro, sizeof(intro), "Now discoverable as \"%s\".", alias);
+	} else {
+		snprintf(intro, sizeof(intro),
+			"Now discoverable as \"%s\". Your phone is searching for Bluetooth devices.", alias);
+	}
+	y += zmc_text(cr, intro, FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 18;
 	if (bt.status[0]) {
 		zmc_set_rgb(cr, ACCENTS[app.accent].color);
 		y += zmc_text(cr, bt.status, FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 14;
@@ -2450,10 +2462,13 @@ static double draw_bluetooth(cairo_t *cr) {
 		char line[64];
 		bool told = d->connected && strcmp(d->mac, more.mac) == 0;
 		any_connected |= d->connected;
-		if (told && bt_charge(&more) >= 0) {
-			snprintf(line, sizeof(line), "Connected, %d%%", bt_charge(&more));
+		int bat = (told && bt_charge(&more) >= 0) ? bt_charge(&more) : d->battery;
+		if (d->connected && bat >= 0) {
+			snprintf(line, sizeof(line), "Connected, %d%%", bat);
 		} else {
-			snprintf(line, sizeof(line), "%s", d->connected ? "Connected" : d->paired ? "Not connected" :
+			snprintf(line, sizeof(line), "%s",
+				d->connected ? "Connected" :
+				d->paired ? "Not connected" :
 				"Tap to pair");
 		}
 		if (d->connected) {
@@ -2463,7 +2478,6 @@ static double draw_bluetooth(cairo_t *cr) {
 		}
 		zmc_text(cr, line, FONT_REGULAR, 14, MARGIN, y + 34, 0);
 		if (d->paired) {
-			/* it has a page */
 			double x = zmc.width - MARGIN - 8, cy = y + 28;
 			zmc_fg(cr);
 			cairo_set_line_width(cr, 1.8);
@@ -2479,13 +2493,18 @@ static double draw_bluetooth(cairo_t *cr) {
 		y += 70;
 	}
 	if (any_connected) {
-		/* not by itself while something is connected: see ztos-bt-state */
 		y = zmc_button(cr, MARGIN, y + 6, 130, "search", ACT_BT_SCAN, 0) + 12;
 	}
 	if (bt.n == 0) {
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-		y += zmc_text(cr, "No devices.", FONT_REGULAR,
+		y += zmc_text(cr, bt.loading ? "searching for devices…" : "No devices.", FONT_REGULAR,
 			14, MARGIN, y, zmc.width - 2 * MARGIN) + 20;
+	}
+	if (!any_connected) {
+		zmc_set_rgb(cr, ACCENTS[app.accent].color);
+		zmc_text(cr, "search again", FONT_SEMILIGHT, 19, MARGIN, y + 8, 0);
+		zmc_add_hit(0, y, zmc.width, 46, ACT_BT_SCAN, 0);
+		y += 56;
 	}
 	if (bt_menu >= 0 && bt_menu < bt.n && menu_at >= 0) {
 		struct bt_device *d = &bt.dev[bt_menu];
@@ -2526,7 +2545,6 @@ static double draw_bt_device(cairo_t *cr) {
 		y += zmc_text(cr, "Battery level not known", FONT_REGULAR, 14, MARGIN, y, w) + 16;
 	}
 	if (told && more.mode[0]) {
-		/* the three of them, the one in use in the accent colour */
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, "Noise control", FONT_REGULAR, 14, MARGIN, y, 0);
 		double x = MARGIN;
@@ -3119,7 +3137,7 @@ static double draw_audio(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Sound engine", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "PipeWire 1.6.9 / PulseAudio Server", FONT_REGULAR, 15, MARGIN, y + 20, 0);
+	zmc_text(cr, "PipeWire 1.6.11 / PulseAudio Server", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 66;
 }
@@ -3127,12 +3145,18 @@ static double draw_audio(cairo_t *cr) {
 static double draw_battery(cairo_t *cr) {
 	double y = zmc_header(cr, "battery saver");
 
-	char cap[32], stat[32], volt[32];
+	char cap[32], stat[32], volt[32], design[32], health[32], chg_model[32], chg_online[16];
 	read_sys_file(hw_file(hw_battery(), "capacity"), cap, sizeof(cap));
 	read_sys_file(hw_file(hw_battery(), "status"), stat, sizeof(stat));
 	read_sys_file(hw_file(hw_battery(), "voltage_now"), volt, sizeof(volt));
-	int pct = cap[0] ? atoi(cap) : 51;
-	double v = volt[0] ? atoi(volt) / 1000000.0 : 3.80;
+	read_sys_file(hw_file(hw_battery(), "charge_full_design"), design, sizeof(design));
+	read_sys_file(hw_file(hw_battery(), "health"), health, sizeof(health));
+	read_sys_file(hw_file(hw_charger(), "model_name"), chg_model, sizeof(chg_model));
+	read_sys_file(hw_file(hw_charger(), "online"), chg_online, sizeof(chg_online));
+	int pct = cap[0] ? atoi(cap) : 100;
+	double v = volt[0] ? atoi(volt) / 1000000.0 : 4.20;
+	long design_mah = design[0] ? atol(design) / 1000 : 5200;
+	if (design_mah <= 0) design_mah = 5200;
 
 	char big_str[16];
 	snprintf(big_str, sizeof(big_str), "%d%%", pct);
@@ -3141,8 +3165,9 @@ static double draw_battery(cairo_t *cr) {
 	y += 64;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	char est[64];
-	snprintf(est, sizeof(est), "%s, %.2f V, Maxim MAX17055", stat[0] ? stat : "Discharging", v);
+	char est[128];
+	snprintf(est, sizeof(est), "%s, %.2f V, MT6358 Fuel Gauge",
+		stat[0] ? stat : "Discharging", v);
 	zmc_text(cr, est, FONT_REGULAR, 14, MARGIN, y, 0);
 	y += 36;
 
@@ -3157,7 +3182,20 @@ static double draw_battery(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Battery information", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "3000 mAh Li-Ion, Health Good", FONT_REGULAR, 15, MARGIN, y + 20, 0);
+	char bat_info[128];
+	snprintf(bat_info, sizeof(bat_info), "%ld mAh Li-Polymer, Health %s",
+		design_mah, health[0] ? health : "Good");
+	zmc_text(cr, bat_info, FONT_REGULAR, 15, MARGIN, y + 20, 0);
+	y += 52;
+
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	zmc_text(cr, "Charging", FONT_REGULAR, 13, MARGIN, y, 0);
+	zmc_fg(cr);
+	char chg_info[128];
+	snprintf(chg_info, sizeof(chg_info), "USB-C fast charge (%s) — %s",
+		chg_model[0] ? chg_model : "RT9470D",
+		(chg_online[0] == '1') ? "Connected" : "On battery");
+	zmc_text(cr, chg_info, FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 60;
 }
@@ -3165,33 +3203,40 @@ static double draw_battery(cairo_t *cr) {
 static double draw_cpu(cairo_t *cr) {
 	double y = zmc_header(cr, "processor");
 
-	char p0_f[32], p4_f[32], load[64];
+	char p0_f[32], p0_min[32], p0_max[32], p6_f[32], p6_min[32], p6_max[32], load[64];
 	read_sys_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", p0_f, sizeof(p0_f));
-	read_sys_file("/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq", p4_f, sizeof(p4_f));
+	read_sys_file("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq", p0_min, sizeof(p0_min));
+	read_sys_file("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", p0_max, sizeof(p0_max));
+	read_sys_file("/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq", p6_f, sizeof(p6_f));
+	read_sys_file("/sys/devices/system/cpu/cpufreq/policy6/cpuinfo_min_freq", p6_min, sizeof(p6_min));
+	read_sys_file("/sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq", p6_max, sizeof(p6_max));
 	read_sys_file("/proc/loadavg", load, sizeof(load));
-	double f0 = p0_f[0] ? atoi(p0_f) / 1000.0 : 1794.0;
-	double f4 = p4_f[0] ? atoi(p4_f) / 1000.0 : 2704.0;
+	double f0 = p0_f[0] ? atoi(p0_f) / 1000.0 : 1700.0;
+	int f0_min = p0_min[0] ? atoi(p0_min) / 1000 : 500;
+	int f0_max = p0_max[0] ? atoi(p0_max) / 1000 : 1700;
+	double f6 = p6_f[0] ? atoi(p6_f) / 1000.0 : 2000.0;
+	int f6_min = p6_min[0] ? atoi(p6_min) / 1000 : 850;
+	int f6_max = p6_max[0] ? atoi(p6_max) / 1000 : 2000;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "SoC Architecture", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "Samsung Exynos 9810 (10nm LPP)", FONT_SEMILIGHT, 20, MARGIN, y + 18, 0);
-	y += 56;
+	y += zmc_text(cr, "MediaTek Helio G70 (MT6769V/CB)", FONT_SEMILIGHT, 20, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 28;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "LITTLE Cluster (Cores 0-3, Cortex-A55)", FONT_REGULAR, 13, MARGIN, y, 0);
+	zmc_text(cr, "LITTLE Cluster (6\xc3\x97 Cortex-A55, Cores 0-5)", FONT_REGULAR, 13, MARGIN, y, 0);
 	char c0_str[64];
-	snprintf(c0_str, sizeof(c0_str), "%.0f MHz (350 - 1794 MHz)", f0);
+	snprintf(c0_str, sizeof(c0_str), "%.0f MHz (%d - %d MHz)", f0, f0_min, f0_max);
 	zmc_fg(cr);
 	zmc_text(cr, c0_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 	y += 52;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "BIG Cluster (Cores 4-7, M3 Cheetah)", FONT_REGULAR, 13, MARGIN, y, 0);
-	char c4_str[64];
-	snprintf(c4_str, sizeof(c4_str), "%.0f MHz (400 - 2704 MHz)", f4);
+	zmc_text(cr, "BIG Cluster (2\xc3\x97 Cortex-A75, Cores 6-7)", FONT_REGULAR, 13, MARGIN, y, 0);
+	char c6_str[64];
+	snprintf(c6_str, sizeof(c6_str), "%.0f MHz (%d - %d MHz)", f6, f6_min, f6_max);
 	zmc_fg(cr);
-	zmc_text(cr, c4_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
+	zmc_text(cr, c6_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 	y += 52;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
@@ -3214,12 +3259,12 @@ static double draw_vm(cairo_t *cr) {
 
 	struct sysinfo si;
 	sysinfo(&si);
-	double total_ram = si.totalram * si.mem_unit / 1e9;
-	double free_ram = si.freeram * si.mem_unit / 1e9;
+	double total_ram = (double)si.totalram * si.mem_unit / (1024.0 * 1024.0 * 1024.0);
+	double free_ram = (double)si.freeram * si.mem_unit / (1024.0 * 1024.0 * 1024.0);
 	double used_ram = total_ram - free_ram;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "Physical Memory (LPDDR4X)", FONT_REGULAR, 13, MARGIN, y, 0);
+	zmc_text(cr, "Physical Memory (4 GB LPDDR4X)", FONT_REGULAR, 13, MARGIN, y, 0);
 	char ram_str[64];
 	snprintf(ram_str, sizeof(ram_str), "%.2f GB used of %.2f GB", used_ram, total_ram);
 	zmc_fg(cr);
@@ -3237,12 +3282,26 @@ static double draw_vm(cairo_t *cr) {
 		double total_disk = (double)fs.f_blocks * fs.f_frsize / 1e9;
 		double free_disk = (double)fs.f_bavail * fs.f_frsize / 1e9;
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-		zmc_text(cr, "UFS 2.1 Storage", FONT_REGULAR, 13, MARGIN, y, 0);
+		zmc_text(cr, "Internal eMMC Storage", FONT_REGULAR, 13, MARGIN, y, 0);
 		char disk_str[64];
 		snprintf(disk_str, sizeof(disk_str), "%.1f GB free of %.1f GB", free_disk, total_disk);
 		zmc_fg(cr);
 		zmc_text(cr, disk_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 		y += 52;
+	}
+	if (access("/sys/block/mmcblk1/size", R_OK) == 0) {
+		char sd_sz[32];
+		read_sys_file("/sys/block/mmcblk1/size", sd_sz, sizeof(sd_sz));
+		double sd_gb = sd_sz[0] ? strtod(sd_sz, NULL) * 512.0 / 1e9 : 0.0;
+		if (sd_gb > 0.0) {
+			cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+			zmc_text(cr, "microSD Card", FONT_REGULAR, 13, MARGIN, y, 0);
+			char sd_str[64];
+			snprintf(sd_str, sizeof(sd_str), "%.1f GB detected", sd_gb);
+			zmc_fg(cr);
+			zmc_text(cr, sd_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
+			y += 52;
+		}
 	}
 
 	return y + 20;
@@ -3251,20 +3310,23 @@ static double draw_vm(cairo_t *cr) {
 static double draw_gpu(cairo_t *cr) {
 	double y = zmc_header(cr, "graphics");
 
-	char cur_f[32];
+	char cur_f[32], min_f[32], max_f[32];
 	read_sys_file(hw_file(hw_gpu(), "cur_freq"), cur_f, sizeof(cur_f));
-	double mhz = cur_f[0] ? atoi(cur_f) / 1000000.0 : 260.0;
+	read_sys_file(hw_file(hw_gpu(), "min_freq"), min_f, sizeof(min_f));
+	read_sys_file(hw_file(hw_gpu(), "max_freq"), max_f, sizeof(max_f));
+	double mhz = cur_f[0] ? atoi(cur_f) / 1000000.0 : 823.0;
+	int min_mhz = min_f[0] ? atoi(min_f) / 1000000 : 299;
+	int max_mhz = max_f[0] ? atoi(max_f) / 1000000 : 823;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "GPU Engine", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "ARM Mali-G72 MP18 (Bifrost)", FONT_SEMILIGHT, 21, MARGIN, y + 18, 0);
-	y += 56;
+	y += zmc_text(cr, "ARM Mali-G52 2EEMC2 (Panfrost)", FONT_SEMILIGHT, 21, MARGIN, y + 18, zmc.width - 2 * MARGIN) + 28;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Clock frequency", FONT_REGULAR, 13, MARGIN, y, 0);
 	char f_str[64];
-	snprintf(f_str, sizeof(f_str), "%.0f MHz (260, 455, 572 MHz)", mhz);
+	snprintf(f_str, sizeof(f_str), "%.0f MHz (%d - %d MHz)", mhz, min_mhz, max_mhz);
 	zmc_fg(cr);
 	zmc_text(cr, f_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 	y += 52;
@@ -3279,13 +3341,13 @@ static double draw_gpu(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Display Hardware", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "Super AMOLED 1440x2960 @ 60.00 Hz", FONT_REGULAR, 15, MARGIN, y + 20, 0);
+	zmc_text(cr, "6.6\" IPS LCD, 1080 \xc3\x97 2408 (60 Hz)", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 	y += 52;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Display Compositor", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "Wayland / wlroots 0.20 + OpenGL ES 2.0", FONT_REGULAR, 15, MARGIN, y + 20, 0);
+	zmc_text(cr, "Wayland / wlroots 0.20.2 + OpenGL ES 2.0", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 60;
 }
@@ -3529,12 +3591,49 @@ static double draw_about(cairo_t *cr) {
 	double y = zmc_header(cr, "about");
 
 	y = about_row(cr, y, "Phone", a->phone, a->hardware);
+	y = about_row(cr, y, "Processor", "MediaTek Helio G70 (MT6769V/CB)",
+		"Octa-core (2\xc3\x97 Cortex-A75 @ 2.0 GHz + 6\xc3\x97 Cortex-A55 @ 1.7 GHz)");
+	{
+		char gf[32], gdet[96];
+		read_sys_file(hw_file(hw_gpu(), "cur_freq"), gf, sizeof(gf));
+		int gmhz = gf[0] ? atoi(gf) / 1000000 : 823;
+		snprintf(gdet, sizeof(gdet), "Panfrost mainline driver (%d MHz live)", gmhz);
+		y = about_row(cr, y, "Graphics", "ARM Mali-G52 2EEMC2 @ 820 MHz", gdet);
+	}
+	y = about_row(cr, y, "Display", "6.6\" IPS LCD, 1080 \xc3\x97 2408 (60 Hz)", NULL);
 	if (a->bootloader[0]) y = about_row(cr, y, "Bootloader", a->bootloader, NULL);
 	y = about_row(cr, y, "Operating System", a->os, a->os_detail);
 	if (a->kernel[0]) y = about_row(cr, y, "Kernel", a->kernel, a->kernel_build);
 	y = about_row(cr, y, "Shell", a->shell, a->shell_detail);
 
 	struct sysinfo si;
+	if (sysinfo(&si) == 0) {
+		double total_ram = (double)si.totalram * si.mem_unit / (1024.0 * 1024.0 * 1024.0);
+		snprintf(value, sizeof(value), "4 GB LPDDR4X (%.2f GiB usable)", total_ram);
+		y = about_row(cr, y, "Memory", value, NULL);
+	}
+	{
+		struct statvfs fs;
+		if (statvfs("/", &fs) == 0) {
+			double total_disk = (double)fs.f_blocks * fs.f_frsize / 1e9;
+			double free_disk = (double)fs.f_bavail * fs.f_frsize / 1e9;
+			const char *sd = access("/sys/block/mmcblk1/size", R_OK) == 0 ? "microSD detected" : "Internal eMMC";
+			snprintf(value, sizeof(value), "%.1f GB free of %.1f GB", free_disk, total_disk);
+			y = about_row(cr, y, "Storage", value, sd);
+		}
+	}
+	{
+		char cap[32], volt[32], design[32], det[96];
+		read_sys_file(hw_file(hw_battery(), "capacity"), cap, sizeof(cap));
+		read_sys_file(hw_file(hw_battery(), "voltage_now"), volt, sizeof(volt));
+		read_sys_file(hw_file(hw_battery(), "charge_full_design"), design, sizeof(design));
+		long mah = design[0] ? atol(design) / 1000 : 5200;
+		if (mah <= 0) mah = 5200;
+		snprintf(value, sizeof(value), "%ld mAh Li-Polymer", mah);
+		snprintf(det, sizeof(det), "%d%%, %.2f V, MT6358 fuel gauge, USB-C fast charge",
+			cap[0] ? atoi(cap) : 100, volt[0] ? atoi(volt) / 1000000.0 : 4.20);
+		y = about_row(cr, y, "Battery", value, det);
+	}
 	if (sysinfo(&si) == 0) {
 		long up = si.uptime;
 		snprintf(value, sizeof(value), "%ld hours, %ld mins", up / 3600, (up % 3600) / 60);
@@ -3615,7 +3714,7 @@ static double draw_perf(cairo_t *cr) {
 
 	char value[160], a[32], b[32], online[32];
 	read_sys_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", a, sizeof(a));
-	read_sys_file("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", b, sizeof(b));
+	read_sys_file("/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq", b, sizeof(b));
 	read_sys_file("/sys/devices/system/cpu/online", online, sizeof(online));
 	snprintf(value, sizeof(value), "little %d MHz, big %d MHz, cores %s online",
 		atoi(a) / 1000, atoi(b) / 1000, online);
@@ -3995,7 +4094,6 @@ static void activate(int action, int arg) {
 			snprintf(cmd, sizeof(cmd), "ztos-bt-state connect %s", d->mac);
 			snprintf(bt.status, sizeof(bt.status), "connecting to %.60s…", d->name);
 		} else {
-			/* headsets pair with "just works": no code to compare */
 			snprintf(cmd, sizeof(cmd), "ztos-bt-state pair %s", d->mac);
 			snprintf(bt.status, sizeof(bt.status), "pairing with %.60s…", d->name);
 		}
@@ -4350,7 +4448,7 @@ static void activate(int action, int arg) {
 		{
 			char cmd[256];
 			snprintf(cmd, sizeof(cmd),
-				"ztos-auth sh -c 'echo %s > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor && echo %s > /sys/devices/system/cpu/cpufreq/policy4/scaling_governor' 2>/dev/null &",
+				"ztos-auth sh -c 'echo %s > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor && echo %s > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor' 2>/dev/null &",
 				app.cpu_gov, app.cpu_gov);
 			if (system(cmd) != 0) {}
 		}

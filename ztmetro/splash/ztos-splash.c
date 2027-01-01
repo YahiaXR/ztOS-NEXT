@@ -75,9 +75,7 @@
 #include <pango/pangocairo.h>
 #include <systemd/sd-bus.h>
 
-/* the shell's FONT_LIGHT and draw_splash's size (ztmetro.c): keep them equal */
-#define FONT_LOGO	"Segoe UI Light, Selawik Light, Open Sans Light, sans-serif"
-#define LOGO_PT		56.0
+#define WP81_SPLASH_SZ	112.0
 #define FONT_TREE	"DejaVu Sans Mono, Noto Sans Mono, Liberation Mono, monospace"
 #define TREE_PT		9.0	/* the tree's text, points */
 #define LINE_PT		13.0	/* one row of the tree */
@@ -882,18 +880,29 @@ static void put(struct ctx *x, cairo_surface_t *s, int y, int rows) {
 	}
 }
 
-/* draw_splash's logo, as draw_text lays it out (ztmetro.c) */
-static PangoLayout *logo_layout(cairo_t *cr, const struct ctx *x) {
-	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string(FONT_LOGO);
-	pango_font_description_set_absolute_size(desc, LOGO_PT * PANGO_SCALE);
-	pango_layout_set_font_description(layout, desc);
-	pango_font_description_free(desc);
-	pango_layout_set_text(layout, "ztOS", -1);
-	pango_layout_set_width(layout, (int)(x->w * PANGO_SCALE));
-	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-	pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
-	return layout;
+static void draw_wp81_logo(cairo_t *cr, double cx, double cy, double sz) {
+	const double s = sz / 87.600;
+	cairo_save(cr);
+	cairo_translate(cr, cx - 87.314 * s / 2.0, cy - sz / 2.0);
+	cairo_scale(cr, s, s);
+	/* Top-Left */
+	cairo_move_to(cr, 0.000, 12.402); cairo_line_to(cr, 35.687, 7.542);
+	cairo_line_to(cr, 35.703, 41.964); cairo_line_to(cr, 0.000, 42.167);
+	cairo_close_path(cr);
+	/* Top-Right */
+	cairo_move_to(cr, 39.996, 6.906); cairo_line_to(cr, 87.314, 0.000);
+	cairo_line_to(cr, 87.314, 41.527); cairo_line_to(cr, 39.996, 41.903);
+	cairo_close_path(cr);
+	/* Bottom-Left */
+	cairo_move_to(cr, 0.000, 45.747); cairo_line_to(cr, 35.672, 45.996);
+	cairo_line_to(cr, 35.672, 80.422); cairo_line_to(cr, 0.000, 75.535);
+	cairo_close_path(cr);
+	/* Bottom-Right */
+	cairo_move_to(cr, 39.996, 46.235); cairo_line_to(cr, 87.314, 46.565);
+	cairo_line_to(cr, 87.314, 87.600); cairo_line_to(cr, 39.996, 80.908);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	cairo_restore(cr);
 }
 
 static PangoLayout *tree_layout(cairo_t *cr, const char *text) {
@@ -928,12 +937,8 @@ static void ctx_layout(struct ctx *x, const struct prefs *p, int theme) {
 	cairo_surface_t *tmp = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 8, 8);
 	cairo_t *cr = cairo_create(tmp);
 	cairo_scale(cr, s, s);
-	PangoLayout *logo = logo_layout(cr, x);
-	int tw, th;
-	pango_layout_get_pixel_size(logo, &tw, &th);
-	double top = (x->h - th) / 2.0;
-	double baseline = pango_layout_get_baseline(logo) / (double)PANGO_SCALE;
-	g_object_unref(logo);
+	double top = (x->h - WP81_SPLASH_SZ) / 2.0;
+	double baseline = WP81_SPLASH_SZ;
 	PangoLayout *cell = tree_layout(cr, "0000000000");
 	PangoRectangle ink, logical;
 	pango_layout_get_extents(cell, &ink, &logical);
@@ -1051,13 +1056,8 @@ static void paint_full(struct ctx *x) {
 	set_grey(cr, x->c.bg);
 	cairo_paint(cr);
 	cairo_scale(cr, x->scale, x->scale);
-	set_grey(cr, x->c.fg);
-	PangoLayout *logo = logo_layout(cr, x);
-	int tw, th;
-	pango_layout_get_pixel_size(logo, &tw, &th);
-	cairo_move_to(cr, 0, (x->h - th) / 2.0);	/* draw_text: y += (box_h - th) / 2 */
-	pango_cairo_show_layout(cr, logo);
-	g_object_unref(logo);
+	cairo_set_source_rgb(cr, 0.0, 188.0 / 255.0, 242.0 / 255.0);
+	draw_wp81_logo(cr, x->w / 2.0, x->h / 2.0, WP81_SPLASH_SZ);
 	cairo_destroy(cr);
 	put(x, s, 0, x->ph);
 	cairo_surface_destroy(s);
@@ -1122,6 +1122,7 @@ static void pub_clear(void) {
 }
 
 static void publish(const struct ctx *x, const struct row *rows, int n) {
+	if (x->no_tree) return;
 	static const char *state[] = { [R_ROOT] = "init", [R_UNIT] = "run", [R_PROC] = "run",
 		[R_DONE] = "done", [R_FAIL] = "failed", [R_MORE] = "more" };
 	char buf[sizeof(pub_last)];

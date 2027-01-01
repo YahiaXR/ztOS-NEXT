@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,7 @@
 #include <unistd.h>
 
 #include <linux/videodev2.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 
 #include "zrnmetrocore.h"
 #include "zrnmetrogpu.h"
@@ -56,7 +58,7 @@
 #define N_CONTROLS	5
 #define ROLL_DIR	"ztCamera"	/* ~/Pictures/ztCamera, where captures go */
 
-enum source_kind { SRC_SCENE, SRC_REPLAY, SRC_V4L2, SRC_RAW };
+enum source_kind { SRC_SCENE, SRC_REPLAY, SRC_V4L2, SRC_RAW, SRC_LIBCAM };
 enum mode { MODE_PHOTO, MODE_VIDEO };
 enum hit { HIT_NONE, HIT_BACK, HIT_MORE, HIT_CONTROL, HIT_SHUTTER, HIT_VIDEO,
 	HIT_FACING, HIT_LENSES, HIT_THUMB, HIT_DIAL, HIT_MENU, HIT_VIEW };
@@ -117,13 +119,21 @@ static struct {
 	int fps;
 	char note[130];		/* the last thing worth a line at the bottom */
 	uint32_t note_until;
-} ui = { .mode = MODE_PHOTO, .dial = -1, .timer_left = -1, .ctl = { 0, 0, 0, 0, 6 } };
+} ui = { .mode = MODE_PHOTO, .dial = -1, .timer_left = -1, .ctl = { 0, 0, 0, 0, 6 }, .rec_fd = -1 };
 
 static cairo_surface_t *chrome, *dial_sf, *scratch, *prev, *white;
 static unsigned chrome_rev, dial_rev;
 static bool chrome_stale;
 static cairo_surface_t *last_shot, *review_shot;
 static char last_path[384], roll_dir[256];
+static char video_dir[256];
+static volatile sig_atomic_t sig_toggle_rec;
+static volatile sig_atomic_t sig_toggle_facing;
+static volatile sig_atomic_t sig_quit;
+
+static void on_sigusr1(int s) { (void)s; sig_toggle_rec = 1; }
+static void on_sigusr2(int s) { (void)s; sig_toggle_facing = 1; }
+static void on_sigterm(int s) { (void)s; sig_quit = 1; }
 static int roll_count;
 static const char *replay_path;
 static int replay_w = FRAME_W, replay_h = FRAME_H;
@@ -132,6 +142,31 @@ static const char *device_path;
 
 static void note(const char *fmt, ...);
 #include "raw-source.h"
+#ifdef X662_LIBCAM
+#include "x662-libcam.h"
+#include "x662-gl.h"
+static bool x662_want_front;
+static uint32_t x662_last_seq;
+static cairo_surface_t *x662_cairo_from_bgra(uint8_t *bgra, int w, int h) {
+	if (!bgra || w <= 0 || h <= 0) {
+		free(bgra);
+		return NULL;
+	}
+	cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) {
+		free(bgra);
+		cairo_surface_destroy(s);
+		return NULL;
+	}
+	uint8_t *dst = cairo_image_surface_get_data(s);
+	int stride = cairo_image_surface_get_stride(s);
+	for (int y = 0; y < h; y++)
+		memcpy(dst + (size_t)y * stride, bgra + (size_t)y * w * 4, (size_t)w * 4);
+	cairo_surface_mark_dirty(s);
+	free(bgra);
+	return s;
+}
+#endif
 
 /* ---- where things sit, in points ----------------------------------------- */
 
@@ -196,7 +231,10 @@ static void roll_scan(void) {
 	struct dirent *e;
 	while ((e = readdir(d))) {
 		size_t n = strlen(e->d_name);
-		if (n < 5 || strcmp(e->d_name + n - 4, ".png") != 0) {
+		bool ok = (n >= 5 && strcasecmp(e->d_name + n - 4, ".png") == 0) ||
+			  (n >= 5 && strcasecmp(e->d_name + n - 4, ".jpg") == 0) ||
+			  (n >= 6 && strcasecmp(e->d_name + n - 5, ".jpeg") == 0);
+		if (!ok) {
 			continue;
 		}
 		roll_count++;
@@ -225,17 +263,54 @@ static cairo_surface_t *thumb_of(cairo_surface_t *s) {
 	return t;
 }
 
+static cairo_surface_t *load_image_surface(const char *path) {
+	size_t n = strlen(path);
+	if (n >= 5 && strcasecmp(path + n - 4, ".png") == 0)
+		return cairo_image_surface_create_from_png(path);
+	GdkPixbuf *pb = gdk_pixbuf_new_from_file(path, NULL);
+	if (!pb)
+		return NULL;
+	GdkPixbuf *rot = gdk_pixbuf_apply_embedded_orientation(pb);
+	g_object_unref(pb);
+	if (!rot)
+		return NULL;
+	int w = gdk_pixbuf_get_width(rot);
+	int h = gdk_pixbuf_get_height(rot);
+	int nch = gdk_pixbuf_get_n_channels(rot);
+	int rstride = gdk_pixbuf_get_rowstride(rot);
+	const guchar *px = gdk_pixbuf_get_pixels(rot);
+	cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+		uint8_t *dst = cairo_image_surface_get_data(s);
+		int dstride = cairo_image_surface_get_stride(s);
+		for (int y = 0; y < h; y++) {
+			const guchar *sr = px + (size_t)y * rstride;
+			uint8_t *dr = dst + (size_t)y * dstride;
+			for (int x = 0; x < w; x++) {
+				dr[x * 4 + 0] = sr[x * nch + 2];
+				dr[x * 4 + 1] = sr[x * nch + 1];
+				dr[x * 4 + 2] = sr[x * nch + 0];
+				dr[x * 4 + 3] = nch >= 4 ? sr[x * nch + 3] : 255;
+			}
+		}
+		cairo_surface_mark_dirty(s);
+	}
+	g_object_unref(rot);
+	return s;
+}
+
 static void thumb_load(void) {
 	cairo_surface_destroy(last_shot);
 	last_shot = NULL;
 	if (!last_path[0]) {
 		return;
 	}
-	cairo_surface_t *s = cairo_image_surface_create_from_png(last_path);
-	if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+	cairo_surface_t *s = load_image_surface(last_path);
+	if (s && cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
 		last_shot = thumb_of(s);
 	}
-	cairo_surface_destroy(s);
+	if (s)
+		cairo_surface_destroy(s);
 	chrome_redraw_mark();
 }
 
@@ -255,6 +330,11 @@ static void frame_alloc(int w, int h) {
 
 static void source_stop(void) {
 	raw_close();
+#ifdef X662_LIBCAM
+	x662_cam_close();
+	xgl_reset();
+	x662_last_seq = 0;
+#endif
 	if (src.fd >= 0) {
 		zmc_watch_fd(src.fd, NULL, NULL);
 		if (src.nbuf) {
@@ -377,6 +457,22 @@ static void v4l2_ready(int fd, void *data);
 static void source_start(enum source_kind want) {
 	source_stop();
 	switch (want) {
+#ifdef X662_LIBCAM
+	case SRC_LIBCAM:
+		if (x662_cam_open(x662_want_front ? X662_CAM_FRONT : X662_CAM_REAR)) {
+			src.kind = SRC_LIBCAM;
+			ui.front = x662_want_front;
+			x662_last_seq = 0;
+			frame_alloc(x662_cam_height() > 0 ? x662_cam_height() : 780,
+				x662_cam_width() > 0 ? x662_cam_width() : 1052);
+			snprintf(src.name, sizeof(src.name), "%s %dx%d",
+				x662_cam_model(), x662_cam_width(), x662_cam_height());
+			x662_cam_set_controls(ui.ctl[0], ui.ctl[1], ui.ctl[2], ui.ctl[3], ui.ctl[4]);
+			break;
+		}
+		note("libcamera: %s", x662_cam_error());
+		/* fall through */
+#endif
 	case SRC_RAW:
 		if (raw_open(raw.cam)) {
 			src.kind = SRC_RAW;
@@ -678,11 +774,20 @@ static struct {
 	cairo_surface_t *shot;
 	char path[320];
 	cairo_status_t status;
-	bool busy, done;
+	bool busy, done, is_jpeg;
 } save;
 
 static void *save_thread(void *unused) {
 	(void)unused;
+#ifdef X662_LIBCAM
+	if (save.is_jpeg) {
+		int sw = 0, sh = 0;
+		bool ok = x662_cam_save_jpeg(save.path, &sw, &sh);
+		save.status = ok ? CAIRO_STATUS_SUCCESS : CAIRO_STATUS_WRITE_ERROR;
+		__atomic_store_n(&save.done, true, __ATOMIC_RELEASE);
+		return NULL;
+	}
+#endif
 	save.status = cairo_surface_write_to_png(save.shot, save.path);
 	__atomic_store_n(&save.done, true, __ATOMIC_RELEASE);
 	return NULL;
@@ -690,10 +795,26 @@ static void *save_thread(void *unused) {
 
 static void capture_photo(void) {
 	cairo_surface_t *shot = NULL;
+#ifdef X662_LIBCAM
+	bool use_jpeg = (src.kind == SRC_LIBCAM);
+	if (use_jpeg) {
+		if (!x662_cam_seq()) {
+			note("no frame yet");
+			return;
+		}
+		int sw = 0, sh = 0;
+		shot = x662_cairo_from_bgra(x662_cam_dup_upright_bgra(&sw, &sh), sw, sh);
+		if (!shot) {
+			note("could not take a photo");
+			return;
+		}
+	} else
+#else
+	bool use_jpeg = false;
+#endif
 	if (cairo_surface_status(src.frame) != CAIRO_STATUS_SUCCESS) {
 		return;
-	}
-	if (src.kind == SRC_RAW) {
+	} else if (src.kind == SRC_RAW) {
 		if (!raw.seq) {
 			note("no frame yet");
 			return;
@@ -712,10 +833,11 @@ static void capture_photo(void) {
 	localtime_r(&now, &tm);
 	char path[320];
 	unsigned n = 0;
+	const char *ext = use_jpeg ? "jpg" : "png";
 	do {
-		snprintf(path, sizeof(path), "%s/IMG_%02d%02d%02d_%02d%02d%02d_%u.png",
+		snprintf(path, sizeof(path), "%s/IMG_%02d%02d%02d_%02d%02d%02d_%u.%s",
 			roll_dir, tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday,
-			tm.tm_hour, tm.tm_min, tm.tm_sec, n);
+			tm.tm_hour, tm.tm_min, tm.tm_sec, n, ext);
 		n++;
 	} while (access(path, F_OK) == 0 && n < 10000);
 	if (access(path, F_OK) == 0) {
@@ -730,6 +852,7 @@ static void capture_photo(void) {
 		return;
 	}
 	save.shot = shot;
+	save.is_jpeg = use_jpeg;
 	snprintf(save.path, sizeof(save.path), "%s", path);
 	save.status = CAIRO_STATUS_SUCCESS;
 	save.done = false;
@@ -770,6 +893,26 @@ static void record_start(void) {
 	time_t now = time(NULL);
 	struct tm tm;
 	localtime_r(&now, &tm);
+#ifdef X662_LIBCAM
+	if (src.kind == SRC_LIBCAM) {
+		const char *dir = video_dir[0] ? video_dir : roll_dir;
+		snprintf(ui.rec_path, sizeof(ui.rec_path), "%s/VID_%02d%02d%02d_%02d%02d%02d.mp4",
+			dir, tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday,
+			tm.tm_hour, tm.tm_min, tm.tm_sec);
+		if (!x662_cam_rec_start(ui.rec_path)) {
+			note("cannot record: %s", x662_cam_error());
+			return;
+		}
+		ui.recording = true;
+		ui.rec_fd = -1;
+		ui.rec_start = ui.rec_last_write = zmc_now_ms();
+		ui.rec_bytes = 0;
+		zmc_haptic("heavy");
+		note("recording 720p60 -> %s", strrchr(ui.rec_path, '/') + 1);
+		chrome_redraw_mark();
+		return;
+	}
+#endif
 	snprintf(ui.rec_path, sizeof(ui.rec_path), "%s/VID_%02d%02d%02d_%02d%02d%02d.bgra",
 		roll_dir, tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday,
 		tm.tm_hour, tm.tm_min, tm.tm_sec);
@@ -790,6 +933,21 @@ static void record_stop(const char *why) {
 		return;
 	}
 	ui.recording = false;
+#ifdef X662_LIBCAM
+	if (x662_cam_rec_active() || (src.kind == SRC_LIBCAM && ui.rec_fd < 0)) {
+		size_t bytes = 0;
+		double rfps = 0.0;
+		uint32_t frames = 0, dropped = 0;
+		x662_cam_rec_stop(&bytes, &rfps, &frames, &dropped);
+		ui.rec_bytes = bytes;
+		roll_scan();
+		note("%s %.1f MB (%u f @ %.1f fps, drop %u) %s",
+			why ? why : "recorded", bytes / 1048576.0, frames, rfps, dropped,
+			strrchr(ui.rec_path, '/') ? strrchr(ui.rec_path, '/') + 1 : ui.rec_path);
+		chrome_redraw_mark();
+		return;
+	}
+#endif
 	if (ui.rec_fd >= 0) {
 		close(ui.rec_fd);
 		ui.rec_fd = -1;
@@ -810,6 +968,10 @@ static void frame_arrived(void) {
 		ui.fps_clock = now;
 		chrome_redraw_mark();
 	}
+#ifdef X662_LIBCAM
+	if (src.kind == SRC_LIBCAM)
+		return;	/* libcamera thread encodes MP4 directly at full 60 fps */
+#endif
 	if (ui.recording && now - ui.rec_last_write >= 1000 / REC_FPS) {
 		const uint8_t *data = cairo_image_surface_get_data(src.frame);
 		size_t left = (size_t)cairo_image_surface_get_stride(src.frame) * src.h;
@@ -1394,6 +1556,11 @@ static void overlay(int page) {
 		chrome_rev++;
 	}
 	/* the viewfinder: the frame's middle, filling the screen */
+#ifdef X662_LIBCAM
+	if (src.kind == SRC_LIBCAM) {
+		xgl_draw(zmc.width, zmc.height);
+	} else
+#endif
 	if (src.kind == SRC_RAW) {
 		raw_draw();
 	} else if (src.frame) {
@@ -1522,6 +1689,18 @@ static void source_cycle(void) {
 
 /* Rear only; the driver limits how many moves one load may make. */
 static void aperture_toggle(void) {
+#ifdef X662_LIBCAM
+	if (src.kind == SRC_LIBCAM) {
+		if (x662_cam_is_front()) {
+			note("flash is rear camera only");
+			return;
+		}
+		enum x662_flash_mode next = (enum x662_flash_mode)((x662_cam_get_flash() + 1) % 3);
+		x662_cam_set_flash(next);
+		note("flash: %s", next == X662_FLASH_OFF ? "off" : next == X662_FLASH_ON ? "on" : "torch");
+		return;
+	}
+#endif
 	if (raw.cam != RAW_REAR) {
 		note("only the rear camera has an aperture");
 		return;
@@ -1536,6 +1715,16 @@ static void aperture_toggle(void) {
 }
 
 static void facing_toggle(void) {
+#ifdef X662_LIBCAM
+	if (src.kind == SRC_LIBCAM) {
+		if (ui.recording)
+			record_stop("recorded");
+		x662_want_front = !x662_want_front;
+		source_start(SRC_LIBCAM);
+		note("%s camera", x662_want_front ? "front" : "rear");
+		return;
+	}
+#endif
 	static bool ir_parked;	/* IR has no picture yet: the test scene shows, the next tap is rear */
 	if (src.kind == SRC_RAW || ir_parked) {
 		/* rear, front, IR, each from the one before */
@@ -1597,10 +1786,10 @@ static void review_open(void) {
 	cairo_surface_destroy(review_shot);
 	review_shot = NULL;
 	if (last_path[0]) {
-		cairo_surface_t *s = cairo_image_surface_create_from_png(last_path);
-		if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+		cairo_surface_t *s = load_image_surface(last_path);
+		if (s && cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
 			review_shot = s;
-		} else {
+		} else if (s) {
 			cairo_surface_destroy(s);
 		}
 	}
@@ -1650,6 +1839,10 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 			int v = dial_index_at(c, x, y);
 			if (v != ui.ctl[c]) {
 				ui.ctl[c] = v;
+#ifdef X662_LIBCAM
+				if (src.kind == SRC_LIBCAM)
+					x662_cam_set_controls(ui.ctl[0], ui.ctl[1], ui.ctl[2], ui.ctl[3], ui.ctl[4]);
+#endif
 				zmc_haptic("tick");
 			}
 		} else if (down == HIT_SHUTTER && ui.mode == MODE_PHOTO) {
@@ -1657,6 +1850,10 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 			ui.focusing = true;
 			ui.focused = false;
 			ui.focus_at = time;
+#ifdef X662_LIBCAM
+			if (src.kind == SRC_LIBCAM && !x662_cam_is_front() && ui.ctl[1] == 0)
+				x662_cam_trigger_af();
+#endif
 			chrome_redraw_mark();
 			zmc_haptic("tick");
 		}
@@ -1671,6 +1868,10 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		int v = dial_index_at(c, x, y);
 		if (v != ui.ctl[c]) {
 			ui.ctl[c] = v;
+#ifdef X662_LIBCAM
+			if (src.kind == SRC_LIBCAM)
+				x662_cam_set_controls(ui.ctl[0], ui.ctl[1], ui.ctl[2], ui.ctl[3], ui.ctl[4]);
+#endif
 			zmc_haptic("tick");
 		}
 		return true;
@@ -1739,7 +1940,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		break;
 	case HIT_LENSES:
 		if (!off) {
-			if (src.kind == SRC_RAW) {
+			if (src.kind == SRC_RAW || src.kind == SRC_LIBCAM) {
 				aperture_toggle();
 			} else {
 				source_cycle();
@@ -1781,6 +1982,15 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		} else if (ui.timer_left > 0) {
 			ui.timer_left = -1;	/* a tap cancels the self-timer */
 			chrome_redraw_mark();
+#ifdef X662_LIBCAM
+		} else if (src.kind == SRC_LIBCAM && !x662_cam_is_front()) {
+			ui.focusing = true;
+			ui.focused = false;
+			ui.focus_at = time;
+			x662_cam_trigger_af();
+			note("focusing");
+			chrome_redraw_mark();
+#endif
 		}
 		break;
 	default:
@@ -1807,10 +2017,22 @@ static void tick(void) {
 			chrome_redraw_mark();
 		}
 	}
-	if (ui.focusing && !ui.focused && now - ui.focus_at > 550) {
-		ui.focusing = false;
-		ui.focused = true;
-		chrome_redraw_mark();
+	if (ui.focusing && !ui.focused) {
+#ifdef X662_LIBCAM
+		if (src.kind == SRC_LIBCAM && !x662_cam_is_front()) {
+			int afs = x662_cam_af_state();
+			if (afs == 2 || now - ui.focus_at > 1500) {
+				ui.focusing = false;
+				ui.focused = (afs == 2 || now - ui.focus_at > 1500);
+				chrome_redraw_mark();
+			}
+		} else
+#endif
+		if (now - ui.focus_at > 550) {
+			ui.focusing = false;
+			ui.focused = true;
+			chrome_redraw_mark();
+		}
 	}
 	if (ui.timer_left > 0) {
 		static uint32_t last_second;
@@ -1827,12 +2049,43 @@ static void tick(void) {
 	if (ui.recording && now - ui.rec_start >= 1000) {
 		chrome_redraw_mark();	/* the clock in the corner */
 	}
+	if (sig_quit) {
+		record_stop("recorded");
+		source_stop();
+#ifdef X662_LIBCAM
+		x662_cam_shutdown();
+#endif
+		_exit(0);
+	}
+	if (sig_toggle_facing) {
+		sig_toggle_facing = 0;
+		facing_toggle();
+		chrome_redraw_mark();
+	}
+	if (sig_toggle_rec) {
+		sig_toggle_rec = 0;
+		ui.mode = MODE_VIDEO;
+		if (ui.recording)
+			record_stop("recorded");
+		else
+			record_start();
+		chrome_redraw_mark();
+	}
 	if (chrome_stale || ui.dial_anim > 0) {
 		zmc_present();
 	}
 	if (now - last_scene >= FPS_MS) {
 		last_scene = now;
 		save_finish();
+#ifdef X662_LIBCAM
+		if (src.kind == SRC_LIBCAM) {
+			uint32_t s = x662_cam_seq();
+			if (s != x662_last_seq) {
+				x662_last_seq = s;
+				frame_arrived();
+			}
+		} else
+#endif
 		if (src.kind == SRC_RAW) {
 			uint32_t was = raw.seq;
 			const char *why = raw_poll();
@@ -1906,6 +2159,9 @@ static void arrived(int page) {
 	roll_scan();
 	thumb_load();
 	source_start(device_path ? SRC_V4L2 : replay_path ? SRC_REPLAY :
+#ifdef X662_LIBCAM
+		x662_cam_available() ? SRC_LIBCAM :
+#endif
 		access(RAW_DEV, F_OK) == 0 ? SRC_RAW : SRC_SCENE);
 	if (src.kind == SRC_SCENE) {
 		snprintf(src.name, sizeof(src.name), "test scene 640x480");
@@ -1988,6 +2244,15 @@ int main(int argc, char **argv) {
 	snprintf(pics, sizeof(pics), "%s/Pictures", home ? home : ".");
 	mkdir(pics, 0755);
 	mkdir(roll_dir, 0755);	/* captures fail quietly without it */
+	char vids[240];
+	snprintf(vids, sizeof(vids), "%s/Videos", home ? home : ".");
+	snprintf(video_dir, sizeof(video_dir), "%s/Videos/" ROLL_DIR, home ? home : ".");
+	mkdir(vids, 0755);
+	mkdir(video_dir, 0755);
+	signal(SIGUSR1, on_sigusr1);
+	signal(SIGUSR2, on_sigusr2);
+	signal(SIGTERM, on_sigterm);
+	signal(SIGINT, on_sigterm);
 	int dial_arg = -1;
 	const char *out_png = NULL;
 	for (int i = 1; i < argc; i++) {
@@ -2015,11 +2280,16 @@ int main(int argc, char **argv) {
 		if (dial_arg < -1 || dial_arg >= N_CONTROLS) return 2;
 		return render_png(out_png, dial_arg);
 	}
+#ifndef X662_LIBCAM
 	if (!device_path && !replay_path && access("/dev/video0", R_OK | W_OK) == 0) {
 		device_path = "/dev/video0";
 	}
+#endif
 	int status = zmc_run(&camera, 0);
 	record_stop(NULL);
 	source_stop();
+#ifdef X662_LIBCAM
+	x662_cam_shutdown();
+#endif
 	return status;
 }

@@ -36,8 +36,8 @@ enum action {
 	ACT_HISTORY_PAGE,
 };
 
-#define BATTERY_PATH	"/sys/class/power_supply/max170xx_battery"
-#define CHARGER_PATH	"/sys/class/power_supply/max77705-charger"
+#define BATTERY_PATH	"/sys/class/power_supply/mt6358-battery"
+#define CHARGER_PATH	"/sys/class/power_supply/rt9471-5-0053"
 #define SLEEP_STATUS	"/run/zrn-sleepd/status"
 #define SLEEP_ENABLED	"/var/lib/zrn-sleep/enabled"
 #ifndef SLEEP_LOG
@@ -593,7 +593,7 @@ static double draw_page_sleep(cairo_t *cr) {
 		snprintf(chg_buf, sizeof(chg_buf), "Disconnected (running on battery)");
 	y = zmc_field(cr, y, "Power supply", chg_buf);
 
-	y = zmc_field(cr, y, "Power IC hardware", "Maxim MAX17055 Fuel Gauge • MAX77705 PMIC");
+	y = zmc_field(cr, y, "Power IC hardware", "MediaTek MT6358 Fuel Gauge \xe2\x80\xa2 Richtek RT9470D Charger");
 	y += 16;
 
 	// Action buttons

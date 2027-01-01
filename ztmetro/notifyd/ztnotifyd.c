@@ -259,6 +259,109 @@ static void plain(char *out, size_t size, const char *in)
  * at again when it has come). Returns the file's path, or "" until there is one. */
 #define MAX_ART 4
 static struct { pid_t pid; char url[300]; } art_job[MAX_ART];
+static void art_path(char *out, size_t size, const char *url);
+
+static void url_encode(char *out, size_t size, const char *in)
+{
+	size_t o = 0;
+	for (const unsigned char *p = (const unsigned char *)in; *p && o + 4 < size; p++) {
+		unsigned char c = *p;
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+				(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+			out[o++] = (char)c;
+		} else if (c == ' ') {
+			out[o++] = '+';
+		} else {
+			o += (size_t)snprintf(out + o, size - o, "%%%02X", c);
+		}
+	}
+	out[o] = 0;
+}
+
+/* Fetch 1000x1000 album cover from Deezer (fallback: iTunes) asynchronously
+ * into ~/.cache/ztmetro/hd-art/<hash>.jpg so Spotify tiles aren't stuck on
+ * Android's 300x300 MediaMetadata bitmap. Returns HD path once cached. */
+static void art_hd_lookup(char *out, size_t size, const char *key,
+			  const char *title, const char *artist, const char *fallback_url)
+{
+	if (strcmp(key, "com.spotify.music") != 0 || (!title[0] && !artist[0])) {
+		art_path(out, size, fallback_url);
+		return;
+	}
+	const char *home = getenv("HOME");
+	if (!home || !home[0]) {
+		art_path(out, size, fallback_url);
+		return;
+	}
+	char cache_key[320];
+	snprintf(cache_key, sizeof(cache_key), "%s\x1f%s", artist, title);
+	unsigned long long h = 1469598103934665603ULL;
+	for (const char *p = cache_key; *p; p++)
+		h = (h ^ (unsigned char)*p) * 1099511628211ULL;
+	char root[280], dir[310], jpg[360], miss[360];
+	snprintf(root, sizeof(root), "%s/.cache/ztmetro", home);
+	mkdir(root, 0700);
+	snprintf(dir, sizeof(dir), "%s/hd-art", root);
+	mkdir(dir, 0700);
+	snprintf(jpg, sizeof(jpg), "%s/%016llx.jpg", dir, h);
+	snprintf(miss, sizeof(miss), "%s/%016llx.miss", dir, h);
+	struct stat st;
+	if (stat(jpg, &st) == 0 && st.st_size >= 8192) {
+		snprintf(out, size, "%s", jpg);
+		return;
+	}
+	/* Immediate fallback to Droidloom's local bitmap while HD fetches */
+	art_path(out, size, fallback_url);
+	if (stat(miss, &st) == 0 && (time(NULL) - st.st_mtime) < 86400) {
+		return;
+	}
+	char job_id[200];
+	snprintf(job_id, sizeof(job_id), "hd:%016llx", h);
+	for (int i = 0; i < MAX_ART; i++)
+		if (art_job[i].pid > 0 && !strcmp(art_job[i].url, job_id))
+			return;
+	for (int i = 0; i < MAX_ART; i++) {
+		if (art_job[i].pid > 0)
+			continue;
+		char ea[200], et[200], eq[300];
+		char q_raw[260];
+		snprintf(q_raw, sizeof(q_raw), "%s %s", artist, title);
+		url_encode(ea, sizeof(ea), artist);
+		url_encode(et, sizeof(et), title);
+		url_encode(eq, sizeof(eq), q_raw);
+		char u1[512], u2[512], u3[512];
+		snprintf(u1, sizeof(u1), "https://api.deezer.com/search?q=artist:%%22%s%%22+track:%%22%s%%22&limit=1", ea, et);
+		snprintf(u2, sizeof(u2), "https://api.deezer.com/search?q=%s&limit=1", eq);
+		snprintf(u3, sizeof(u3), "https://itunes.apple.com/search?term=%s&entity=song&limit=1", eq);
+		pid_t pid = fork();
+		if (pid == 0) {
+			char tmp[380];
+			snprintf(tmp, sizeof(tmp), "%s.part", jpg);
+			execlp("sh", "sh", "-c",
+				"tmp=\"$1\"; dst=\"$2\"; miss=\"$3\"; u1=\"$4\"; u2=\"$5\"; u3=\"$6\"; "
+				"md5=$(curl -sfL --max-time 6 \"$u1\" | grep -oE '\"md5_image\":\"[0-9a-f]{32}\"' | head -n1 | cut -d'\"' -f4); "
+				"[ -z \"$md5\" ] && md5=$(curl -sfL --max-time 6 \"$u2\" | grep -oE '\"md5_image\":\"[0-9a-f]{32}\"' | head -n1 | cut -d'\"' -f4); "
+				"if [ -n \"$md5\" ]; then "
+				"  img=\"https://cdn-images.dzcdn.net/images/cover/${md5}/1000x1000-000000-80-0-0.jpg\"; "
+				"else "
+				"  img=$(curl -sfL --max-time 6 \"$u3\" | grep -oE '\"artworkUrl100\":\"[^\"]+\"' | head -n1 | cut -d'\"' -f4 | sed 's/100x100bb/1000x1000bb/g'); "
+				"fi; "
+				"if [ -n \"$img\" ] && curl -sfL --max-time 12 --max-filesize 5000000 -o \"$tmp\" \"$img\"; then "
+				"  sz=$(wc -c < \"$tmp\" 2>/dev/null || echo 0); "
+				"  mg=$(od -An -tx1 -N2 \"$tmp\" 2>/dev/null | tr -d ' \n'); "
+				"  if [ \"$sz\" -ge 8192 ] && [ \"$mg\" = \"ffd8\" ]; then mv -f \"$tmp\" \"$dst\"; rm -f \"$miss\"; exit 0; fi; "
+				"fi; "
+				"rm -f \"$tmp\"; touch \"$miss\"",
+				"sh", tmp, jpg, miss, u1, u2, u3, (char *)NULL);
+			_exit(127);
+		}
+		if (pid > 0) {
+			art_job[i].pid = pid;
+			snprintf(art_job[i].url, sizeof(art_job[i].url), "%s", job_id);
+		}
+		return;
+	}
+}
 
 static void art_path(char *out, size_t size, const char *url)
 {
@@ -345,9 +448,18 @@ static void signal_player(const char *name, const char *status, const char *titl
 		key[o++] = strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-", *c) ? *c : '_';
 	}
 	key[o] = 0;
+	/* Normalize Droidloom MPRIS bus suffix (e.g. droidloom_com_spotify_music -> com.spotify.music) */
+	if (!strncmp(key, "droidloom_", 10) && key[10]) {
+		char pkg[64];
+		size_t j = 0;
+		for (const char *c = key + 10; *c && j + 1 < sizeof(pkg); c++)
+			pkg[j++] = (*c == '_') ? '.' : *c;
+		pkg[j] = 0;
+		snprintf(key, sizeof(key), "%s", pkg);
+	}
 	if (!key[0])
 		return;
-	art_path(p, sizeof(p), art_url);
+	art_hd_lookup(p, sizeof(p), key, title, artist, art_url);
 	if (p[0])
 		snprintf(img, sizeof(img), "|image=%s", p);
 	plain(t, sizeof(t), title[0] ? title : "Unknown");
