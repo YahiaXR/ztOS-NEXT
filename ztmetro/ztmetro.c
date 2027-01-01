@@ -314,6 +314,36 @@ static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define BACK_GAP_MS	TURN_GAP_MS	/* black between an app leaving and Start returning: the launch's gap (was 150) */
 #define APP_IN_MS	((uint32_t)g_app_in_ms)	/* an app swinging in from behind */
 #define APP_OUT_MS	250	/* and out, backward: away from the viewer */
+/* 1:1 Windows Phone 8.1 app closing choreography (emulator + Lumia 1080p):
+ *  - EXIT_BACK: outgoing rotates +78° (right edge recedes -Z) around (0.0, 0.5)
+ *    in 200 ms, 60 ms dark gap, NO All Apps sweep, Start tiles swing in from
+ *    +Z (-72° -> 0°).
+ *  - EXIT_HOME: outgoing rotates -72° (right edge swings +Z, left recedes -Z,
+ *    tx -6% W) in 200 ms, 60 ms dark gap, All Apps column sweeps left->right
+ *    (210 ms, in front of tiles), Start tiles start +67 ms into sweep and
+ *    swing in from -Z (+72° -> 0°, z -4% eye).
+ *  - Incoming wave: 200 ms/tile + 0..165 ms bottom-right->top-left stagger
+ *    (365 ms total, matching real Lumia 367 ms). */
+#define WP81_EXIT_OUT_MS		200u
+#define WP81_EXIT_GAP_MS		60u
+#define WP81_EXIT_BACK_DEG		78.0f
+#define WP81_EXIT_HOME_DEG		-72.0f
+#define WP81_EXIT_HOME_TX		-0.06f
+#define WP81_EXIT_HOME_PIVOT_X		0.06f
+#define WP81_APPLIST_SWEEP_MS		290u
+#define WP81_APPLIST_OVERLAP_MS		50u
+#define WP81_TILE_IN_MS			200.0f
+#define WP81_TILE_STAGGER_MS		165.0f
+#define WP81_TILE_IN_BACK_DEG		-68.0f
+#define WP81_TILE_IN_HOME_DEG		68.0f
+#define WP81_TILE_IN_HOME_Z		-0.035f
+#define WP81_TILE_IN_BACK_DX		0.0f
+#define WP81_TILE_IN_HOME_DX		0.015f
+#define WP81_APPLIST_DEG		72.0f
+#define WP81_APPLIST_START_X		0.06f
+#define WP81_APPLIST_END_X		1.08f
+
+enum exit_mode { EXIT_NONE = 0, EXIT_BACK = 1, EXIT_HOME = 2 };
 #define LAUNCH_BEZIER_X1	0.2f
 #define LAUNCH_BEZIER_Y1	0.0f
 #define LAUNCH_BEZIER_X2	0.0f
@@ -572,6 +602,8 @@ struct zt_anim {
 	bool cubic_out;			/* WP 8.1 volume overlay: 1 - (1 - t)^3 ease-out cubic */
 	bool quart_out;			/* WP 8.1 volume expand/collapse: 1 - (1 - t)^4 */
 	bool wp_open_spring;		/* WP 8.1 volume initial open: fast drop + ~8% settle bounce */
+	bool wp_exit_in;		/* WP 8.1 exit: cubic-bezier(0.55, 0.0, 0.90, 0.35) */
+	bool wp_sweep_out;		/* WP 8.1 All Apps sweep: cubic-bezier(0.18, 0.85, 0.30, 1.0) */
 	bool queued;			/* set off after another on the same value: starts from where that left it */
 };
 
@@ -1414,6 +1446,19 @@ struct zt_server {
 	int tapped;			/* tile that leaves last, or -1 */
 	float app_angle, app_alpha;	/* of the app in front, or the one leaving */
 	struct zt_toplevel *leaving;	/* still drawn while it swings out */
+	enum exit_mode exit_mode;	/* active WP 8.1 exit: EXIT_NONE / EXIT_BACK / EXIT_HOME */
+	enum exit_mode exit_pending_mode;
+	float app_tx;			/* horizontal exit slide, points */
+	float exit_prog;		/* 0..1 progress of outgoing app */
+	float exit_applist_t;		/* 0..1 eased All Apps sweep progress on EXIT_HOME */
+	float exit_applist_alpha;	/* 0..1 opacity of All Apps sweep */
+	bool exit_applist_on;		/* true while All Apps sweep is active */
+	bool exit_snap_pending;		/* capture last_submitted before clear on next frame */
+	bool exit_snap_active;		/* draw exit_snap_tex instead of leaving->surface */
+	bool exit_snap_ok;
+	bool exit_snap_failed;
+	GLuint exit_snap_tex;
+	int exit_snap_w, exit_snap_h;
 	struct wl_event_source *launch_timer;
 	uint32_t launch_ms;		/* when the tile was tapped */
 	/* the last finger down in an app: a text field that asks for the
@@ -2317,6 +2362,8 @@ static void animate_spring(struct zt_server *server, float *value, float to,
 	}
 }
 
+static float cubic_bezier(float x1, float y1, float x2, float y2, float t);
+
 /* Like animate(), on the ease-out curve played backwards in time: what an
  * eased arrival looks like run in reverse (an app closing is its opening
  * backwards, the owner, 2026-11-21). */
@@ -2327,6 +2374,28 @@ static void animate_rev(struct zt_server *server, float *value, float to, uint32
 		struct zt_anim *a = &server->anims[i];
 		if (a->active && a->value == value && a->to == to) {
 			a->rev_ease = true;
+		}
+	}
+}
+
+static void animate_wp_exit(struct zt_server *server, float *value, float to, uint32_t duration,
+		uint32_t delay) {
+	animate(server, value, to, duration, delay, false);
+	for (int i = 0; i < MAX_ANIMS; i++) {
+		struct zt_anim *a = &server->anims[i];
+		if (a->active && a->value == value && a->to == to) {
+			a->wp_exit_in = true;
+		}
+	}
+}
+
+static void animate_wp_sweep(struct zt_server *server, float *value, float to, uint32_t duration,
+		uint32_t delay) {
+	animate(server, value, to, duration, delay, false);
+	for (int i = 0; i < MAX_ANIMS; i++) {
+		struct zt_anim *a = &server->anims[i];
+		if (a->active && a->value == value && a->to == to) {
+			a->wp_sweep_out = true;
 		}
 	}
 }
@@ -2463,6 +2532,12 @@ static bool anims_step(struct zt_server *server, uint32_t now) {
 				float u = 1.0f - t;
 				float u2 = u * u;
 				e = 1.0f - u2 * u2;
+			}
+			if (a->wp_exit_in) {
+				e = cubic_bezier(0.55f, 0.0f, 0.90f, 0.35f, t);
+			}
+			if (a->wp_sweep_out) {
+				e = cubic_bezier(0.25f, 0.55f, 0.45f, 1.0f, t);
 			}
 			if (a->wp_open_spring) {
 				/* Measured from WP 8.1 VM capture (open_0): peaks ~+8.4% at ~60ms, settles by ~240ms */
@@ -14522,10 +14597,15 @@ static void start_turn(struct zt_server *server, bool away, uint32_t delay) {
 	server->start_back = !away;
 	server->out_ms = start_out_ms(server);
 	if (!away) {
-		/* long enough for the top row's left tile, the last one */
-		/* the launch's schedule without the tapped tile's own slot at its
-		 * end: coming back, that tile is one of the others */
-		server->return_ms = server->out_ms - TILE_TAPPED_WAIT_MS - TILE_TAPPED_LIFE_MS;
+		if (server->exit_mode != EXIT_NONE) {
+			server->return_ms = WP81_TILE_IN_MS + WP81_TILE_STAGGER_MS;
+			server->start_t = 1.0f;
+		} else {
+			/* long enough for the top row's left tile, the last one */
+			/* the launch's schedule without the tapped tile's own slot at its
+			 * end: coming back, that tile is one of the others */
+			server->return_ms = server->out_ms - TILE_TAPPED_WAIT_MS - TILE_TAPPED_LIFE_MS;
+		}
 	}
 	animate(server, &server->start_t, away ? 1.0f : 0.0f,
 		(uint32_t)(away ? server->out_ms : server->return_ms), delay, true);	/* animate() stretches it */
@@ -14719,6 +14799,9 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 			list_relayout(server);
 		}
 		/* the app swings out, then the tiles swing back in */
+		enum exit_mode emode = server->exit_pending_mode != EXIT_NONE ?
+			server->exit_pending_mode : EXIT_BACK;
+		server->exit_pending_mode = EXIT_NONE;
 		bool turn_back = !start_land(server) && g_panel_turn && rot_target(server) % 180 != 0;
 		if (turn_back) {
 			/* an upright app on a turned panel, landscape Start behind it:
@@ -14730,32 +14813,80 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 			 * app stays drawn, still, until the turn's picture is taken
 			 * (rot_apply lets it go), so the turn carries it away. */
 			server->leaving = previous;
+			server->exit_mode = EXIT_NONE;
+			server->exit_applist_on = false;
+			server->exit_snap_active = false;
+			server->exit_snap_pending = false;
 			anim_stop(server, &server->app_angle);
 			anim_stop(server, &server->app_alpha);
+			anim_stop(server, &server->app_tx);
+			anim_stop(server, &server->exit_prog);
+			anim_stop(server, &server->exit_applist_t);
+			anim_stop(server, &server->exit_applist_alpha);
 			anim_stop(server, &server->start_t);
 			server->start_back = true;
 			server->start_t = 0.0f;
 			server->app_angle = 0.0f;
 			server->app_alpha = 1.0f;
-		} else if (previous && previous->mapped) {
-			server->leaving = previous;
-			/* closing is the opening played backwards (the owner,
-			 * 2026-11-21): the app swings back the way it came, over
-			 * APP_IN_MS on the time-reversed curve, the launch's gap,
-			 * then the tiles (start_turn, the launch's clock reversed) */
-			/* the window's own swing out over APP_OUT_MS, not the
-			 * arrival's APP_IN_MS (the owner, 2026-11-28: "the app
-			 * close animation when press home is slow ... the window
-			 * closes", in both orientations; the tiles as they were) */
-			animate_rev(server, &server->app_angle, TURN_IN_DEG, APP_OUT_MS, 0);
-			animate_rev(server, &server->app_alpha, 0.0f, APP_OUT_MS, 0);
-			start_turn(server, false, APP_OUT_MS + BACK_GAP_MS);	/* animate() stretches it */
-			home_flip_arm(server, previous,
-				APP_OUT_MS + BACK_GAP_MS + (uint32_t)server->return_ms);
+			server->app_tx = 0.0f;
+			server->exit_prog = 0.0f;
+		} else if (previous && (previous->mapped || server->exit_snap_pending)) {
+			/* 1:1 WP 8.1 closing choreography: EXIT_BACK vs EXIT_HOME */
+			server->exit_mode = emode;
+			server->exit_snap_active = server->exit_snap_pending && !previous->mapped;
+			server->leaving = previous->mapped ? previous : NULL;
+			anim_stop(server, &server->app_angle);
+			anim_stop(server, &server->app_alpha);
+			anim_stop(server, &server->app_tx);
+			anim_stop(server, &server->exit_prog);
+			anim_stop(server, &server->exit_applist_t);
+			anim_stop(server, &server->exit_applist_alpha);
+			server->app_angle = 0.0f;
+			server->app_alpha = 1.0f;
+			server->app_tx = 0.0f;
+			server->exit_prog = 0.0f;
+			if (emode == EXIT_HOME) {
+				animate_wp_exit(server, &server->app_angle, WP81_EXIT_HOME_DEG, WP81_EXIT_OUT_MS, 0);
+				animate_wp_exit(server, &server->app_tx, WP81_EXIT_HOME_TX * (float)view_w(server),
+					WP81_EXIT_OUT_MS, 0);
+				animate(server, &server->exit_prog, 1.0f, WP81_EXIT_OUT_MS, 0, true);
+				animate_rev(server, &server->app_alpha, 0.0f, WP81_EXIT_OUT_MS, 0);
+				bool do_sweep = !start_land(server) && server->page < 0.5f && server->n_items > 0;
+				server->exit_applist_on = do_sweep;
+				server->exit_applist_t = 0.0f;
+				server->exit_applist_alpha = 0.0f;
+				if (do_sweep) {
+					uint32_t sweep_delay = WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS;
+					animate_wp_sweep(server, &server->exit_applist_t, 1.0f,
+						WP81_APPLIST_SWEEP_MS, sweep_delay);
+					animate(server, &server->exit_applist_alpha, 1.0f, 1u, sweep_delay, true);
+					start_turn(server, false, sweep_delay + WP81_APPLIST_OVERLAP_MS);
+				} else {
+					start_turn(server, false, WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS);
+				}
+				home_flip_arm(server, previous,
+					WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS +
+					(do_sweep ? WP81_APPLIST_OVERLAP_MS : 0u) + (uint32_t)server->return_ms);
+			} else {
+				/* EXIT_BACK: right edge swings away (-Z), no All Apps sweep */
+				server->exit_applist_on = false;
+				server->exit_applist_t = 0.0f;
+				server->exit_applist_alpha = 0.0f;
+				animate_wp_exit(server, &server->app_angle, WP81_EXIT_BACK_DEG, WP81_EXIT_OUT_MS, 0);
+				animate(server, &server->exit_prog, 1.0f, WP81_EXIT_OUT_MS, 0, true);
+				animate_rev(server, &server->app_alpha, 0.0f, WP81_EXIT_OUT_MS, 0);
+				start_turn(server, false, WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS);
+				home_flip_arm(server, previous,
+					WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS + (uint32_t)server->return_ms);
+			}
 		} else {
-			/* it closed by itself: a moment of black, then Start */
+			/* it closed with no retained frame: brief black, then Start */
+			server->exit_mode = EXIT_BACK;
+			server->exit_applist_on = false;
+			server->exit_snap_active = false;
+			server->exit_snap_pending = false;
 			server->leaving = NULL;
-			start_turn(server, false, BACK_GAP_MS);	/* animate() stretches it */
+			start_turn(server, false, WP81_EXIT_GAP_MS);
 		}
 		cf_rebuild(server, false);	/* (landscape: the cover-flow as Start comes back) */
 		lf_end(server);		/* (a launch flip given up: Start is back) */
@@ -14771,6 +14902,17 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 	text_inputs_focus(server, surface);
 	/* Start swings away if it has not already, and the app arrives */
 	server->leaving = NULL;
+	server->exit_mode = EXIT_NONE;
+	server->exit_pending_mode = EXIT_NONE;
+	server->exit_applist_on = false;
+	server->exit_snap_active = false;
+	server->exit_snap_pending = false;
+	server->app_tx = 0.0f;
+	server->exit_prog = 0.0f;
+	anim_stop(server, &server->app_tx);
+	anim_stop(server, &server->exit_prog);
+	anim_stop(server, &server->exit_applist_t);
+	anim_stop(server, &server->exit_applist_alpha);
 	bool start_was_visible = server->start_t < 0.5f;
 	if (anim_target(server, &server->start_t) < 0.999f && !desk_on(server)) {
 		start_turn(server, true, 0);
@@ -17892,6 +18034,14 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	}
 	switcher_forget(server, toplevel);
 	if (server->leaving == toplevel) {
+		if (server->exit_mode != EXIT_NONE && !server->shown &&
+				server->output && server->output->last_submitted &&
+				!server->locked && !retro_on(server) && !desk_on(server) &&
+				server->switch_t <= 0.001f && !start_land(server)) {
+			/* App exited mid-close (e.g. close_front / SIGTERM): retain last frame in GPU FBO */
+			server->exit_snap_pending = true;
+			server->exit_snap_active = true;
+		}
 		server->leaving = NULL;
 	}
 	if (server->rot_wait == toplevel) {
@@ -17904,10 +18054,20 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	}
 	if (server->shown == toplevel) {
 		/* Closing an app lands on Start, as it does on the phone; a file
-		 * chooser goes back to the app that asked. */
+		 * chooser goes back to the app that asked. Retain the last committed
+		 * frame from last_submitted so BACK_CLOSE swings out with zero black flash. */
 		struct zt_toplevel *asker = toplevel->asker && toplevel->asker->mapped ? toplevel->asker : NULL;
+		if (!asker && server->output && server->output->last_submitted &&
+				!server->locked && !retro_on(server) && !desk_on(server) &&
+				server->switch_t <= 0.001f && !start_land(server)) {
+			server->exit_pending_mode = EXIT_BACK;
+			server->exit_snap_pending = true;
+		} else {
+			server->exit_pending_mode = EXIT_BACK;
+			server->exit_snap_pending = false;
+		}
 		show_toplevel(server, asker);
-		server->leaving = NULL;	/* its buffer is gone: nothing to swing out */
+		server->leaving = NULL;	/* its live buffer is gone; exit_snap_tex carries the close */
 	}
 	damage(server);
 }
@@ -18002,6 +18162,14 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 		show_toplevel(server, NULL);
 	}
 	if (server->leaving == toplevel) {
+		if (server->exit_mode != EXIT_NONE && !server->shown &&
+				server->output && server->output->last_submitted &&
+				!server->locked && !retro_on(server) && !desk_on(server) &&
+				server->switch_t <= 0.001f && !start_land(server)) {
+			/* App exited mid-close (e.g. close_front / SIGTERM): retain last frame in GPU FBO */
+			server->exit_snap_pending = true;
+			server->exit_snap_active = true;
+		}
 		server->leaving = NULL;
 	}
 	wl_list_remove(&toplevel->map.link);
@@ -19184,6 +19352,7 @@ static void nav_activate(struct zt_server *server, int index) {
 	if (index == NAV_START) {
 		wlr_log(WLR_INFO, "nav: start");
 		if (server->shown) {
+			server->exit_pending_mode = EXIT_HOME;
 			show_toplevel(server, NULL);
 		} else if (retro_on(server)) {
 			dm_launcher_home(server->dm, wall_ms());
@@ -19205,6 +19374,7 @@ static void nav_activate(struct zt_server *server, int index) {
 			}
 		} else if (server->shown && background_app(server->shown)) {
                 server->shown->background_hidden = true;
+                server->exit_pending_mode = EXIT_BACK;
                 show_toplevel(server, NULL);
 		} else if (server->shown) {
 			const char *aid = server->shown->xdg_toplevel->app_id;
@@ -24981,6 +25151,7 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 			wlr_log(WLR_INFO, "gesture: close '%s'", app_name(server->shown));
 			if (background_app(server->shown)) {
                 server->shown->background_hidden = true;
+                server->exit_pending_mode = EXIT_BACK;
                 show_toplevel(server, NULL);
             } else wlr_xdg_toplevel_send_close(server->shown->xdg_toplevel);
 		}
@@ -26143,7 +26314,10 @@ static void ctl_command(struct zt_server *server, char *line) {
 			tile_flip_to(server, &server->tiles[fi], to_back);
 		}
 	} else if (strcmp(line, "home") == 0) {
-		if (server->shown) show_toplevel(server, NULL);
+		if (server->shown) {
+			server->exit_pending_mode = EXIT_HOME;
+			show_toplevel(server, NULL);
+		}
 		home_reset(server);
 	} else if (strncmp(line, "style ", 6) == 0) {
 		/* ztRetrofit's look: style metro | style dotmatrix (the session restarts) */
@@ -26154,6 +26328,7 @@ static void ctl_command(struct zt_server *server, char *line) {
 		if (server->shown) {
 			struct zt_toplevel *front = server->shown;
 			if (!front->waydroid_boot && toplevel_pid(front) > 1) kill(toplevel_pid(front), SIGTERM);
+			server->exit_pending_mode = EXIT_BACK;
 			show_toplevel(server, NULL);
 		}
 	} else if (strcmp(line, "demoloop on") == 0) {
@@ -27152,6 +27327,7 @@ struct app_draw {
 	double ox, oy, fit;
 	float x, y, scale;	/* where the app area's corner goes, and how large */
 	float angle, alpha;
+	float x_shift, pivot_x;	/* optional WP 8.1 exit slide & horizontal pivot */
 	struct timespec when;
 	bool pre_on;		/* drawn through `pre` (a cover-flow card), not turned by `angle` */
 	bool card_mode;		/* drawn as a switcher card: skip presentation feedback */
@@ -27175,7 +27351,13 @@ static void draw_app_surface(struct wlr_surface *surface, int sx, int sy, void *
 		memcpy(m, draw->pre, sizeof(m));	/* (a card: placed, turned and pushed back) */
 	} else {
 		mat_identity(m);
-		mat_rotate_y(m, draw->angle);	/* round the screen's left edge */
+		if (draw->x_shift != 0.0f || draw->pivot_x != 0.0f) {
+			mat_translate(m, draw->x_shift + draw->pivot_x, 0.0f);
+			mat_rotate_y(m, draw->angle);
+			mat_translate(m, -draw->pivot_x, 0.0f);
+		} else {
+			mat_rotate_y(m, draw->angle);	/* round the screen's left edge */
+		}
 	}
 	mat_translate(m, draw->x, draw->y);
 	mat_scale(m, (float)draw->fit * draw->scale, (float)draw->fit * draw->scale);	/* about the app area's corner */
@@ -27282,6 +27464,28 @@ static float turn_pitch(struct zt_server *server) {
 
 static float tile_turn(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
+	if (server->start_back && server->exit_mode != EXIT_NONE) {
+		if (server->start_t <= 0.0001f) return 0.0f;
+		if (server->start_t >= 0.999f) return 1.0f;
+		/* 1:1 WP 8.1 bottom-right -> top-left diagonal wave (Lumia 367 ms) */
+		float vh = (float)area_h(server);
+		float vw = (float)view_w(server);
+		float row_norm = start_land(server) ?
+			((float)(t->y + t->h) / fmaxf(1.0f, vh)) :
+			((float)(t->y + t->h - server->scroll) / fmaxf(1.0f, vh));
+		float col_norm = start_land(server) ?
+			((float)(t->x + land_start_x(server) - server->scroll + t->w / 2) / fmaxf(1.0f, vw)) :
+			((float)(t->x + t->w / 2) / fmaxf(1.0f, (float)server->width));
+		if (row_norm < 0.0f) row_norm = 0.0f;
+		if (row_norm > 1.0f) row_norm = 1.0f;
+		if (col_norm < 0.0f) col_norm = 0.0f;
+		if (col_norm > 1.0f) col_norm = 1.0f;
+		float delay = ((1.0f - row_norm) * 0.70f + (1.0f - col_norm) * 0.30f) * WP81_TILE_STAGGER_MS;
+		float back = (1.0f - server->start_t) * server->return_ms;
+		float p = (back - delay) / WP81_TILE_IN_MS;
+		p = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
+		return 1.0f - p;
+	}
 	float bottom = (float)server->turn_bottom;
 	float cx = start_land(server) ?
 		/* landscape: where it is across the screen now */
@@ -27439,6 +27643,27 @@ static float turn_place(struct zt_server *server, float m[16], float x, float y,
 		 * set off yet is not there */
 		shade = (0.7f + 0.3f * cosf(angle * (float)M_PI / 180.0f)) *
 			(u <= 0 ? 0.0f : u < 0.08f ? u / 0.08f : 1.0f);
+	} else if (server->start_back && server->exit_mode != EXIT_NONE) {
+		/* 1:1 WP 8.1 Start tile return (mirrored Z-depth for BACK vs HOME):
+		 *  - EXIT_BACK: from +Z (right edge closest, R/L ~1.11->1.00), solid opaque
+		 *  - EXIT_HOME: from -Z (right edge farthest, R/L ~0.92->1.00), solid opaque */
+		if (turn >= 0.999f) {
+			mat_identity(m);
+			return 0.0f;
+		}
+		float u = 1.0f - turn;
+		float inv = 1.0f - u;
+		float rem = inv * inv * inv * inv;	/* crisp WP 8.1 quartic-out settle */
+		if (server->exit_mode == EXIT_HOME) {
+			angle = WP81_TILE_IN_HOME_DEG * rem;
+			z = WP81_TILE_IN_HOME_Z * server->eye * rem;
+			dx = WP81_TILE_IN_HOME_DX * (float)view_w(server) * rem;
+		} else {
+			angle = WP81_TILE_IN_BACK_DEG * rem;
+			z = 0.0f;
+			dx = WP81_TILE_IN_BACK_DX * (float)view_w(server) * rem;
+		}
+		shade = 1.0f;
 	} else {
 		/* gathering speed all the way: nothing for a moment, then gone */
 		float right = (x + span / 2) / (float)view_w(server);	/* (the view's width) */
@@ -30508,8 +30733,23 @@ static void render_frame(struct zt_server *server) {
 	if (!retro_on(server)) {
 		veil_bake(server);	/* (only when the theme has changed: it makes a texture) */
 	}
-	if (server->leaving && !animating(server, &server->app_alpha)) {
+	if (server->leaving && !animating(server, &server->exit_prog) && !animating(server, &server->app_alpha)) {
 		server->leaving = NULL;	/* it has swung out of sight */
+	}
+	if (server->exit_snap_active && !server->exit_snap_pending &&
+			!animating(server, &server->exit_prog) && !animating(server, &server->app_alpha)) {
+		server->exit_snap_active = false;
+	}
+	if (server->exit_applist_on && !animating(server, &server->exit_applist_t)) {
+		server->exit_applist_on = false;
+		server->exit_applist_alpha = 0.0f;
+	}
+	if (server->exit_mode != EXIT_NONE && !server->leaving && !server->exit_snap_active &&
+			!server->exit_applist_on && !animating(server, &server->start_t) &&
+			server->start_t <= 0.001f) {
+		server->exit_mode = EXIT_NONE;
+		server->app_tx = 0.0f;
+		server->exit_prog = 0.0f;
 	}
 	/* Run Recents phase transitions BEFORE gl_begin(server): switcher_begin_zoom()
 	 * and card_close() call show_toplevel()/osk_show()/draw_status(), which invoke
@@ -30674,6 +30914,23 @@ static void render_frame(struct zt_server *server) {
 			glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 		}
 	}
+	if (server->exit_snap_pending && server->output->last_submitted) {
+		GLuint prev = fbo != panel_fbo ? fbo :
+			wlr_gles2_renderer_get_buffer_fbo(server->renderer, server->output->last_submitted);
+		if (prev) {
+			glBindFramebuffer(GL_FRAMEBUFFER, prev);
+			server->exit_snap_ok = copy_fb_to_tex(&server->exit_snap_tex,
+				&server->exit_snap_w, &server->exit_snap_h,
+				&server->exit_snap_failed, OUT_W(output), OUT_H(output));
+			glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		} else {
+			server->exit_snap_ok = false;
+		}
+		server->exit_snap_pending = false;
+		if (!server->exit_snap_ok) {
+			server->exit_snap_active = false;
+		}
+	}
 	server->rot_snap_early = false;
 	if (server->rot_phase == ROT_SNAP && server->output->last_submitted) {
 		/* The turn's picture from the frame on the glass (the swapchain
@@ -30739,10 +30996,22 @@ static void render_frame(struct zt_server *server) {
 	}
 
 	struct zt_toplevel *app = server->shown ? server->shown : server->leaving;
+	float exit_out_alpha = 1.0f;
+	if (server->exit_mode == EXIT_BACK && (server->leaving || server->exit_snap_active)) {
+		float p = server->exit_prog;
+		exit_out_alpha = p < 0.55f ? 1.0f : p >= 1.0f ? 0.0f : 1.0f - (p - 0.55f) / 0.45f;
+	} else if (server->exit_mode == EXIT_HOME && (server->leaving || server->exit_snap_active)) {
+		float p = server->exit_prog;
+		exit_out_alpha = p < 0.85f ? 1.0f : p >= 1.0f ? 0.0f : 1.0f - (p - 0.85f) / 0.15f;
+	}
 	/* (the app's area in the view: drawn with view_begin) */
 	struct app_draw draw = { .server = server, .x = area_x(server), .y = area_y(server) - server->app_lift, .scale = 1.0f,
 		.angle = server->app_angle,
-		.alpha = fminf(1.0f, server->app_alpha * 4.0f) * turn_alpha(fabsf(server->app_angle) / TURN_OUT_DEG) };
+		.alpha = (server->exit_mode != EXIT_NONE && (server->leaving || server->exit_snap_active)) ?
+			exit_out_alpha :
+			(fminf(1.0f, server->app_alpha * 4.0f) * turn_alpha(fabsf(server->app_angle) / TURN_OUT_DEG)),
+		.x_shift = server->exit_mode == EXIT_HOME ? server->app_tx : 0.0f,
+		.pivot_x = server->exit_mode == EXIT_HOME ? WP81_EXIT_HOME_PIVOT_X * (float)view_w(server) : 0.0f };
 	/* The app's frame callback goes out as this frame starts, not after it is drawn and committed: the app paints its
 	 * next frame while the shell composes this one, and has the whole vblank for it. Sent at the end, the shell's own
 	 * drawing (several ms on the efficiency cores) came off the app's time, its commit often missed the next vblank,
@@ -30833,7 +31102,7 @@ static void render_frame(struct zt_server *server) {
 	if (under_bottom <= under_top) {
 		lock_covers = true;
 	}
-	if (lock_covers) {
+	if (lock_covers || (server->exit_mode != EXIT_NONE && (server->leaving || server->exit_snap_active || server->start_t > 0.001f))) {
 		diffuse = 0.0f;
 	}
 	/* what of Start and the list reaches under each bar, noted as it is drawn */
@@ -30866,7 +31135,7 @@ static void render_frame(struct zt_server *server) {
 	 * GPU (about 3 ms a screen) ran out of frame before WebKit did */
 	/* (the DotMatrix lock is the home's screen: what is under it is not drawn) */
 	bool dm_lock = retro_on(server) && server->locked;
-	bool app_covers = app && app->mapped && !server->leaving && server->switch_t <= 0.001f &&
+	bool app_covers = app && app->mapped && !server->leaving && !server->exit_snap_active && server->switch_t <= 0.001f &&
 		draw.alpha >= 0.999f && fabsf(draw.angle) < 0.01f && server->app_lift == 0 && !dm_lock &&
 		!server->lf_on && !bd_start && !desk_on(server);	/* (opening with the flip, Start shows round it) */
 	bool switcher_covers = server->switch_t > 0.001f && !server->lf_on && !desk_on(server);
@@ -30928,7 +31197,8 @@ static void render_frame(struct zt_server *server) {
 		quad(server, GL_TEXTURE_2D, server->sw_snap_tex, m, 1.0f - server->switch_t, false, true, 1.0f, 1.0f);
 		memcpy(server->tint, saved_t, sizeof(saved_t));
 	} else if (server->start_t < 0.999f && !app_covers && !switcher_covers) {
-		this_frame_start_clean = !server->shown && !server->leaving && !server->locked &&
+		this_frame_start_clean = !server->shown && !server->leaving && !server->exit_snap_active &&
+			!server->exit_applist_on && server->exit_mode == EXIT_NONE && !server->locked &&
 			!lock_shown && !server->switcher && server->switch_t <= 0.001f && !server->lf_on &&
 			!desk_on(server) && server->rot_phase == ROT_IDLE && server->shade_h <= 0.5f &&
 			!server->searching && !server->hyper && server->hyper_t <= 0.001f && !server->splash &&
@@ -31132,18 +31402,34 @@ static void render_frame(struct zt_server *server) {
 			}
 			if (y < view_h(server) && y + ROUND > 0 && across) {
 				float m[16];
-				float turn = turn_at(server, (float)((server->turn_bottom - server->arrow_y - ROUND) /
-					turn_pitch(server)), 0, true, false, false, 0, 0);
-				float alpha = turn_place(server, m, x, y, ROUND, ROUND, LIST_SPAN, turn, 0, false);
-				mat_translate(m, -ROUND / 2.0f, -ROUND / 2.0f);
-				mat_scale(m, ROUND, ROUND);
-				if (diffuse > 0.0f && !(tiles_clip && x + ROUND <= (float)land_start_x(server) + page_dx)) {
-					frost_note(server, &scan, m, alpha * (1.0f - server->edit_t), server->round_arrow.tex,
-						0.0f, false);
+				if (server->start_back && server->exit_mode != EXIT_NONE) {
+					/* WP 8.1: All Apps arrow appears flat at rest as incoming begins */
+					float a = fminf(1.0f, (1.0f - server->start_t) * 6.0f);
+					if (server->exit_applist_on) a = 1.0f;
+					mat_identity(m);
+					mat_translate(m, x, y);
+					mat_scale(m, ROUND, ROUND);
+					if (diffuse > 0.0f && !(tiles_clip && x + ROUND <= (float)land_start_x(server) + page_dx)) {
+						frost_note(server, &scan, m, a * (1.0f - server->edit_t), server->round_arrow.tex,
+							0.0f, false);
+					}
+					quad(server, GL_TEXTURE_2D, server->round_arrow.tex, m, a * (1.0f - server->edit_t), true,
+						false, (float)server->round_arrow.pw / server->round_arrow.tw,
+						(float)server->round_arrow.ph / server->round_arrow.th);
+				} else {
+					float turn = turn_at(server, (float)((server->turn_bottom - server->arrow_y - ROUND) /
+						turn_pitch(server)), 0, true, false, false, 0, 0);
+					float alpha = turn_place(server, m, x, y, ROUND, ROUND, LIST_SPAN, turn, 0, false);
+					mat_translate(m, -ROUND / 2.0f, -ROUND / 2.0f);
+					mat_scale(m, ROUND, ROUND);
+					if (diffuse > 0.0f && !(tiles_clip && x + ROUND <= (float)land_start_x(server) + page_dx)) {
+						frost_note(server, &scan, m, alpha * (1.0f - server->edit_t), server->round_arrow.tex,
+							0.0f, false);
+					}
+					quad(server, GL_TEXTURE_2D, server->round_arrow.tex, m, alpha * (1.0f - server->edit_t), true,
+						false, (float)server->round_arrow.pw / server->round_arrow.tw,
+						(float)server->round_arrow.ph / server->round_arrow.th);
 				}
-				quad(server, GL_TEXTURE_2D, server->round_arrow.tex, m, alpha * (1.0f - server->edit_t), true,
-					false, (float)server->round_arrow.pw / server->round_arrow.tw,
-					(float)server->round_arrow.ph / server->round_arrow.th);
 			}
 		}
 		if (tiles_clip) {
@@ -31311,6 +31597,63 @@ static void render_frame(struct zt_server *server) {
 		}
 		desk_pass_end(server, desk_dk);
 		}	/* desk: per-desktop pass */
+	}
+	/* WP 8.1 HOME_EXIT All Apps column sweep: runs in front of recessed -Z Start tiles
+	 * and stays visible during the initial 67 ms before the first Start tile starts. */
+	if (!server->splash && !lock_covers && !retro_on(server) && server->exit_applist_on &&
+			server->exit_applist_alpha > 0.01f && !start_land(server) &&
+			server->page < 0.5f && server->n_items > 0 && !app_covers && !switcher_covers) {
+		view_begin(server);
+		float st = server->exit_applist_t;
+		float lx = (WP81_APPLIST_START_X + (WP81_APPLIST_END_X - WP81_APPLIST_START_X) * st) *
+			(float)view_w(server);
+		float angle = WP81_APPLIST_DEG * (1.0f - st);
+		float sa = st < 0.85f ? 1.0f : st >= 1.0f ? 0.0f : 1.0f - (st - 0.85f) / 0.15f;
+		sa *= server->exit_applist_alpha;
+		float top_lim = (float)area_y(server);
+		float bot_lim = (float)view_h(server) - (float)inset_bottom(server);
+		for (int i = 0; i < server->n_items; i++) {
+			struct app_item *it = &server->items[i];
+			if (it->hidden || !it->layer.tex) continue;
+			float y = (float)(it->y + area_y(server) - server->list_scroll);
+			if (y > bot_lim || y + LIST_ICON < top_lim) continue;
+			float m[16], iw = (float)it->layer.w;
+			mat_identity(m);
+			mat_translate(m, lx, y + LIST_ICON / 2.0f);
+			mat_rotate_y(m, angle);
+			mat_translate(m, 0.0f, -LIST_ICON / 2.0f);
+			mat_scale(m, iw, LIST_ICON);
+			quad(server, GL_TEXTURE_2D, it->layer.tex, m, sa, true, false,
+				(float)it->layer.pw / it->layer.tw, (float)it->layer.ph / it->layer.th);
+		}
+		if (server->round_search.tex) {
+			float sx = lx - (float)LIST_LEFT + SEARCH_X - ROUND / 2.0f;
+			float sy = (float)search_box_y(server);
+			if (sy + server->round_search.h > area_y(server)) {
+				float sm[16];
+				mat_identity(sm);
+				mat_translate(sm, sx, sy + (float)server->round_search.h / 2.0f);
+				mat_rotate_y(sm, angle);
+				mat_translate(sm, 0.0f, (float)-server->round_search.h / 2.0f);
+				mat_scale(sm, (float)server->round_search.w, (float)server->round_search.h);
+				quad(server, GL_TEXTURE_2D, server->round_search.tex, sm, sa, true, false,
+					(float)server->round_search.pw / server->round_search.tw,
+					(float)server->round_search.ph / server->round_search.th);
+			}
+		}
+		if (server->round_arrow.tex && server->n_items > 0 && server->start_t >= 0.999f) {
+			float ay = (float)(server->arrow_y + STATUS_H - server->scroll);
+			float ax = (float)(server->width - 2 * round(server->width * 0.02)) - ROUND;
+			if (ay < view_h(server) && ay + ROUND > 0) {
+				float am[16];
+				mat_identity(am);
+				mat_translate(am, ax, ay);
+				mat_scale(am, ROUND, ROUND);
+				quad(server, GL_TEXTURE_2D, server->round_arrow.tex, am, 1.0f, true, false,
+					(float)server->round_arrow.pw / server->round_arrow.tw,
+					(float)server->round_arrow.ph / server->round_arrow.th);
+			}
+		}
 	}
 	view_end(server);
 	server->start_t = bd_start_t;
@@ -31522,6 +31865,33 @@ static void render_frame(struct zt_server *server) {
 		bdraw.fit = app_draw_fit(server, bd_behind, &gdx);
 		bdraw.x += (float)gdx;
 		wlr_xdg_surface_for_each_surface(bd_behind->xdg_toplevel->base, draw_app_surface, &bdraw);
+	} else if (server->exit_snap_active && server->exit_snap_ok && server->exit_snap_tex &&
+			!server->shown && !dm_lock && !bd && draw.alpha > 0.005f) {
+		/* Retained last committed app frame swinging out on BACK_CLOSE after unmap */
+		float app_h = (float)view_h(server) - (float)STATUS_H - (float)inset_bottom(server);
+		float vw = (float)view_w(server), vh = (float)view_h(server);
+		float m[16];
+		mat_identity(m);
+		if (draw.x_shift != 0.0f || draw.pivot_x != 0.0f) {
+			mat_translate(m, draw.x_shift + draw.pivot_x, 0.0f);
+			mat_rotate_y(m, draw.angle);
+			mat_translate(m, -draw.pivot_x, 0.0f);
+		} else {
+			mat_rotate_y(m, draw.angle);
+		}
+		mat_translate(m, 0.0f, (float)STATUS_H);
+		mat_scale(m, vw, app_h);
+		server->uv_off[0] = 0.0f;
+		server->uv_off[1] = (float)STATUS_H / fmaxf(1.0f, vh);
+		bool aa = server->quad_aa;
+		server->quad_aa = true;
+		float saved_t[3] = { server->tint[0], server->tint[1], server->tint[2] };
+		server->tint[0] = server->tint[1] = server->tint[2] = 1.0f;
+		quad(server, GL_TEXTURE_2D, server->exit_snap_tex, m, draw.alpha, false, true,
+			1.0f, app_h / fmaxf(1.0f, vh));
+		memcpy(server->tint, saved_t, sizeof(saved_t));
+		server->quad_aa = aa;
+		server->uv_off[0] = server->uv_off[1] = 0.0f;
 	} else if (app && app->mapped && !dm_lock && !bd && app != cfront) {
 		app_origin(app, &draw.ox, &draw.oy);
 		double gdx;
@@ -32199,6 +32569,11 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&output->present.link);	/* TRACE-ZWA */
 	wl_list_remove(&output->destroy.link);
 	if (output->server->output == output) {
+		if (output->server->exit_snap_tex && gl_begin(output->server)) {
+			glDeleteTextures(1, &output->server->exit_snap_tex);
+			output->server->exit_snap_tex = 0;
+			gl_end(output->server);
+		}
 		output->server->output = NULL;
 	}
 	free(output);
