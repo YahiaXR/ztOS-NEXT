@@ -613,8 +613,8 @@ struct zt_anim {
 	bool cubic_out;			/* WP 8.1 volume overlay: 1 - (1 - t)^3 ease-out cubic */
 	bool quart_out;			/* WP 8.1 volume expand/collapse: 1 - (1 - t)^4 */
 	bool wp_open_spring;		/* WP 8.1 volume initial open: fast drop + ~8% settle bounce */
-	bool wp_exit_in;		/* WP 8.1 exit: cubic-bezier(0.55, 0.0, 0.90, 0.35) */
-	bool wp_sweep_out;		/* WP 8.1 All Apps sweep: cubic-bezier(0.18, 0.85, 0.30, 1.0) */
+	bool wp_exit_in;		/* WP 8.1 exit: cubic-bezier(0.42, 0.0, 1.0, 1.0) */
+	bool wp_sweep_out;		/* WP 8.1 All Apps sweep: cubic-bezier(0.20, 0.20, 0.35, 1.0) */
 	bool queued;			/* set off after another on the same value: starts from where that left it */
 };
 
@@ -14884,6 +14884,7 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 			server->exit_applist_on = false;
 			server->exit_snap_active = false;
 			server->exit_snap_pending = false;
+			server->exit_snap_ok = false;
 			anim_stop(server, &server->app_angle);
 			anim_stop(server, &server->app_alpha);
 			anim_stop(server, &server->app_tx);
@@ -14900,8 +14901,22 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 		} else if (previous && (previous->mapped || server->exit_snap_pending)) {
 			/* 1:1 WP 8.1 closing choreography: EXIT_BACK vs EXIT_HOME */
 			server->exit_mode = emode;
-			server->exit_snap_active = server->exit_snap_pending && !previous->mapped;
-			server->leaving = previous->mapped ? previous : NULL;
+			if (previous->mapped) {
+				/* Pre-snapshot clean 0-deg frame on exit frame 0 while keeping live
+				 * surface active; if the app unmaps mid-close (close_front/SIGTERM),
+				 * retain_leaving_snapshot() switches seamlessly without black drop
+				 * or double-tilting an already-rotated framebuffer. */
+				server->exit_snap_ok = false;
+				server->exit_snap_active = false;
+				server->exit_snap_pending = server->output && server->output->last_submitted &&
+					!server->locked && !retro_on(server) && !desk_on(server) &&
+					server->switch_t <= 0.001f && !start_land(server);
+				server->leaving = previous;
+			} else {
+				server->exit_snap_ok = false;
+				server->exit_snap_active = server->exit_snap_pending;
+				server->leaving = NULL;
+			}
 			anim_stop(server, &server->app_angle);
 			anim_stop(server, &server->app_alpha);
 			anim_stop(server, &server->app_tx);
@@ -14936,13 +14951,15 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 					WP81_EXIT_OUT_MS + WP81_EXIT_GAP_MS +
 					(do_sweep ? WP81_APPLIST_OVERLAP_MS : 0u) + (uint32_t)server->return_ms);
 			} else {
-				/* EXIT_BACK: standard ztOS (origin/main) closing animation.
-				 * Keep exit_snap_active intact if the app unmapped itself. */
+				/* EXIT_BACK: origin/main left-edge geometry and Start tile return,
+				 * driven by smooth ease-in cubic-bezier(0.42, 0, 1, 1) so the tilt
+				 * moves cleanly on every 60 fps frame without animate_rev's ~150 ms
+				 * near-0 deg stall. */
 				server->exit_mode = EXIT_NONE;
 				server->exit_applist_on = false;
 				server->exit_applist_t = 0.0f;
 				server->exit_applist_alpha = 0.0f;
-				animate_rev(server, &server->app_angle, TURN_IN_DEG, APP_OUT_MS, 0);
+				animate_wp_exit(server, &server->app_angle, TURN_IN_DEG, APP_OUT_MS, 0);
 				animate_rev(server, &server->app_alpha, 0.0f, APP_OUT_MS, 0);
 				start_turn(server, false, APP_OUT_MS + BACK_GAP_MS);
 				home_flip_arm(server, previous,
@@ -14954,6 +14971,7 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 			server->exit_applist_on = false;
 			server->exit_snap_active = false;
 			server->exit_snap_pending = false;
+			server->exit_snap_ok = false;
 			server->leaving = NULL;
 			start_turn(server, false, BACK_GAP_MS);
 		}
@@ -14976,6 +14994,7 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 	server->exit_applist_on = false;
 	server->exit_snap_active = false;
 	server->exit_snap_pending = false;
+	server->exit_snap_ok = false;
 	server->app_tx = 0.0f;
 	server->exit_prog = 0.0f;
 	anim_stop(server, &server->app_tx);
@@ -18103,13 +18122,16 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	}
 	switcher_forget(server, toplevel);
 	if (server->leaving == toplevel) {
-		if (server->exit_mode != EXIT_NONE && !server->shown &&
-				server->output && server->output->last_submitted &&
-				!server->locked && !retro_on(server) && !desk_on(server) &&
-				server->switch_t <= 0.001f && !start_land(server)) {
-			/* App exited mid-close (e.g. close_front / SIGTERM): retain last frame in GPU FBO */
-			server->exit_snap_pending = true;
-			server->exit_snap_active = true;
+		if (!server->shown && !server->locked && !retro_on(server) &&
+				!desk_on(server) && server->switch_t <= 0.001f && !start_land(server)) {
+			if (server->exit_snap_ok && server->exit_snap_tex) {
+				/* Reuse clean 0-deg snapshot captured on exit frame 0 (no double-tilt) */
+				server->exit_snap_active = true;
+			} else if (server->output && server->output->last_submitted &&
+					fabsf(server->app_angle) < 1.0f) {
+				server->exit_snap_pending = true;
+				server->exit_snap_active = true;
+			}
 		}
 		server->leaving = NULL;
 	}
@@ -18231,13 +18253,16 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 		show_toplevel(server, NULL);
 	}
 	if (server->leaving == toplevel) {
-		if (server->exit_mode != EXIT_NONE && !server->shown &&
-				server->output && server->output->last_submitted &&
-				!server->locked && !retro_on(server) && !desk_on(server) &&
-				server->switch_t <= 0.001f && !start_land(server)) {
-			/* App exited mid-close (e.g. close_front / SIGTERM): retain last frame in GPU FBO */
-			server->exit_snap_pending = true;
-			server->exit_snap_active = true;
+		if (!server->shown && !server->locked && !retro_on(server) &&
+				!desk_on(server) && server->switch_t <= 0.001f && !start_land(server)) {
+			if (server->exit_snap_ok && server->exit_snap_tex) {
+				/* Reuse clean 0-deg snapshot captured on exit frame 0 (no double-tilt) */
+				server->exit_snap_active = true;
+			} else if (server->output && server->output->last_submitted &&
+					fabsf(server->app_angle) < 1.0f) {
+				server->exit_snap_pending = true;
+				server->exit_snap_active = true;
+			}
 		}
 		server->leaving = NULL;
 	}
@@ -30869,6 +30894,9 @@ static void render_frame(struct zt_server *server) {
 	if (server->exit_snap_active && !server->exit_snap_pending &&
 			!animating(server, &server->exit_prog) && !animating(server, &server->app_alpha)) {
 		server->exit_snap_active = false;
+	}
+	if (!server->leaving && !server->exit_snap_active && !server->exit_snap_pending) {
+		server->exit_snap_ok = false;
 	}
 	if (server->exit_applist_on && !animating(server, &server->exit_applist_t)) {
 		server->exit_applist_on = false;
